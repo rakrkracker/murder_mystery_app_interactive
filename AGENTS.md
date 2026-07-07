@@ -68,6 +68,10 @@ Hard-won rules:
 - Generation runs as a resumable checkpointed job (`lib/generate/job.ts`);
   progress events stream to the theater UI via SSE. Never let a provider error
   kill a run — pause with checkpoint, resume from `/api/mysteries/[id]/resume`.
-- UI: Tailwind + shadcn/ui, dark noir default, `--font-source-serif` for case
-  prose. Player-facing content must never include killer identity, secrets, or
-  `isKiller`/motive fields.
+- UI: Tailwind + shadcn/ui, dual theme (brass-noir dark / daylight-paper light,
+  toggle in the site header; tokens in `app/globals.css`, pre-paint script in
+  `app/layout.tsx`). Serif via the `font-serif`/`prose-case` utilities for case
+  prose; 14px (`text-sm`) is the floor for functional text — 12px only via
+  `SectionLabel` eyebrows. Use semantic tokens (`primary`/`destructive`/
+  `warning`), never raw Tailwind palette colors. Player-facing content must
+  never include killer identity, secrets, or `isKiller`/motive fields.

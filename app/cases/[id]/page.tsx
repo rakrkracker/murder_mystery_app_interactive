@@ -4,8 +4,11 @@
 // A play session is created lazily and remembered per mystery in localStorage.
 
 import { use, useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { Theater } from "@/components/theater";
 import { PlayScreen } from "@/components/play-screen";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import type { PlayerView } from "@/lib/play/view";
 
 type MysteryDetail = {
@@ -71,16 +74,43 @@ export default function CasePage({ params }: { params: Promise<{ id: string }> }
   }, [mystery?.status, sessionId, id]);
 
   if (error) {
-    return <main className="mx-auto max-w-xl px-6 py-20 text-center text-muted-foreground">{error}</main>;
+    return (
+      <CenteredState>
+        <Card className="w-full max-w-sm">
+          <CardContent className="flex flex-col items-center gap-4">
+            <p className="text-sm text-destructive">{error}</p>
+            <Button asChild variant="outline">
+              <Link href="/cases">Back to library</Link>
+            </Button>
+          </CardContent>
+        </Card>
+      </CenteredState>
+    );
   }
   if (!mystery) {
-    return <main className="mx-auto max-w-xl px-6 py-20 text-center text-muted-foreground">Opening the case file…</main>;
+    return (
+      <CenteredState>
+        <p className="shimmer text-sm text-muted-foreground">Opening the case file…</p>
+      </CenteredState>
+    );
   }
   if (mystery.status !== "ready") {
     return <Theater mysteryId={id} onReady={load} />;
   }
   if (!mystery.view || !sessionId) {
-    return <main className="mx-auto max-w-xl px-6 py-20 text-center text-muted-foreground">Laying out the parlour…</main>;
+    return (
+      <CenteredState>
+        <p className="shimmer text-sm text-muted-foreground">Laying out the parlour…</p>
+      </CenteredState>
+    );
   }
   return <PlayScreen mysteryId={id} sessionId={sessionId} view={mystery.view} />;
+}
+
+function CenteredState({ children }: { children: React.ReactNode }) {
+  return (
+    <main className="mx-auto flex min-h-[60vh] w-full max-w-xl flex-col items-center justify-center px-6 text-center">
+      {children}
+    </main>
+  );
 }

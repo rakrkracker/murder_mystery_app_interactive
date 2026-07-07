@@ -4,34 +4,16 @@
 // and the single formal accusation.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import Link from "next/link";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { AccuseDialog } from "@/components/accuse-dialog";
+import { RevealScreen } from "@/components/reveal-screen";
+import { EmptyState } from "@/components/empty-state";
+import { SectionLabel } from "@/components/section-label";
+import type { RevealData, SessionData } from "@/components/play-types";
 import type { PlayerView } from "@/lib/play/view";
-
-type Message = { id: number; characterId: string; sender: "player" | "character"; content: string };
-type NotebookEntry = { id: number; cardId: string; characterId: string | null; summary: string };
-type Progress = { exonerated: number; suspects: number; convictionReady: boolean };
-type SessionData = {
-  status: "active" | "solved" | "failed";
-  messages: Message[];
-  notebook: NotebookEntry[];
-  progress: Progress | null;
-  reveal?: RevealData | null;
-};
-type RevealData = {
-  outcome: "win" | "partial" | "loss";
-  headline: string;
-  detail: string;
-  missingStepTexts: string[];
-  reveal: string;
-  accusedName: string;
-  killerName: string;
-};
 
 export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; sessionId: string; view: PlayerView }) {
   const [session, setSession] = useState<SessionData | null>(null);
@@ -56,7 +38,11 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
   }, [refetch]);
 
   useEffect(() => {
-    chatRef.current?.scrollTo({ top: chatRef.current.scrollHeight, behavior: "smooth" });
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    chatRef.current?.scrollTo({
+      top: chatRef.current.scrollHeight,
+      behavior: reduceMotion ? "auto" : "smooth",
+    });
   }, [session?.messages.length, active, sending]);
 
   const send = async () => {
@@ -111,18 +97,24 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
     <main className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">
       <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-[family-name:var(--font-source-serif)] text-2xl font-semibold text-primary">{view.title}</h1>
-          <p className="text-xs text-muted-foreground">
+          <h1 className="font-serif text-2xl font-semibold text-primary">{view.title}</h1>
+          <p className="mt-0.5 text-sm text-muted-foreground">
             {view.setting.place} · {view.setting.era} · {view.difficulty}
           </p>
         </div>
         <div className="flex items-center gap-3">
           {session?.progress && (
-            <Badge variant="outline" className="text-xs">
+            <span
+              className={`rounded-full border px-3 py-1 text-sm ${
+                session.progress.convictionReady
+                  ? "border-primary/40 text-primary"
+                  : "border-border text-muted-foreground"
+              }`}
+            >
               {session.progress.convictionReady
                 ? "You may have enough to make the case"
                 : `${session.progress.exonerated}/${session.progress.suspects} suspects cleared`}
-            </Badge>
+            </span>
           )}
           <Button variant="destructive" onClick={() => setAccuseOpen(true)} disabled={closed || !session}>
             Make the accusation
@@ -133,40 +125,51 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
       <div className="grid gap-4 lg:grid-cols-[1fr_360px]">
         {/* chat column */}
         <Card className="flex min-h-[70vh] flex-col">
-          <div className="flex gap-1 overflow-x-auto border-b border-border p-2">
+          <div className="no-scrollbar scroll-fade-x flex gap-1 overflow-x-auto border-b border-border p-2">
             {view.suspects.map((s) => (
               <button
                 key={s.id}
+                type="button"
+                aria-pressed={active === s.id}
+                title={s.role}
                 onClick={() => setActive(s.id)}
-                className={`shrink-0 rounded-lg px-3 py-2 text-left transition-colors ${
+                className={`shrink-0 rounded-lg px-3 py-2 text-left transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50 ${
                   active === s.id ? "bg-primary/15 text-primary" : "hover:bg-accent"
                 }`}
               >
                 <div className="text-sm font-medium">{s.name}</div>
-                <div className="max-w-40 truncate text-[11px] text-muted-foreground">{s.role}</div>
+                <div
+                  className={`max-w-48 truncate text-sm ${
+                    active === s.id ? "text-primary" : "text-muted-foreground"
+                  }`}
+                >
+                  {s.role}
+                </div>
               </button>
             ))}
           </div>
 
           {suspect && (
-            <div className="border-b border-border px-4 py-2 text-xs italic text-muted-foreground">
+            <div className="border-b border-border px-4 py-2 text-sm text-muted-foreground italic">
               {suspect.demeanor || suspect.relationshipToVictim}
             </div>
           )}
 
           <div ref={chatRef} className="flex-1 space-y-3 overflow-y-auto p-4">
             {messages.length === 0 && (
-              <p className="py-8 text-center text-sm text-muted-foreground">
+              <EmptyState className="py-8">
                 {`${suspect?.name ?? "The suspect"} is waiting. Ask about the evening, the victim, what they saw — and press when the answers don't sit right.`}
-              </p>
+              </EmptyState>
             )}
             {messages.map((m, i) => (
               <div key={`${m.id}-${i}`} className={`flex ${m.sender === "player" ? "justify-end" : "justify-start"}`}>
                 <div
-                  className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                  className={`max-w-[85%] rounded-2xl border px-4 py-2.5 ${
                     m.sender === "player"
-                      ? "rounded-br-sm bg-primary/20 text-foreground"
-                      : "rounded-bl-sm bg-secondary font-[family-name:var(--font-source-serif)]"
+                      ? "rounded-br-md border-primary/25 bg-primary/12 text-base leading-7 text-foreground"
+                      : m.id === -2
+                        ? "rounded-bl-md border-destructive/40 bg-destructive/10 text-sm leading-relaxed text-destructive"
+                        : "prose-case rounded-bl-md border-border/60 bg-secondary"
                   }`}
                 >
                   {m.content}
@@ -175,7 +178,7 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
             ))}
             {sending && (
               <div className="flex justify-start">
-                <div className="rounded-2xl rounded-bl-sm bg-secondary px-4 py-2.5 text-sm italic text-muted-foreground">
+                <div className="animate-pulse rounded-2xl rounded-bl-md border border-border/60 bg-secondary px-4 py-2.5 text-sm text-muted-foreground italic motion-reduce:animate-none">
                   {suspect?.name.split(" ")[0]} is choosing their words…
                 </div>
               </div>
@@ -211,18 +214,18 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
               <TabsTrigger value="dossier">Dossier</TabsTrigger>
               <TabsTrigger value="notebook">Notebook {session?.notebook.length ? `(${session.notebook.length})` : ""}</TabsTrigger>
             </TabsList>
-            <div className="flex-1 overflow-y-auto px-4 pb-4">
+            <div className="scroll-fade-y flex-1 overflow-y-auto px-4 pb-4">
               <TabsContent value="briefing" className="mt-0 space-y-4">
-                <p className="whitespace-pre-wrap font-[family-name:var(--font-source-serif)] text-sm leading-relaxed">{view.briefing}</p>
+                <p className="prose-case whitespace-pre-wrap">{view.briefing}</p>
                 <div>
-                  <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">The victim</h3>
-                  <p className="whitespace-pre-wrap font-[family-name:var(--font-source-serif)] text-sm leading-relaxed">
+                  <SectionLabel className="mb-1">The victim</SectionLabel>
+                  <p className="prose-case whitespace-pre-wrap">
                     <span className="font-semibold">{view.victim.name}</span>, {view.victim.role}. {view.victim.profile}
                   </p>
                 </div>
                 <div>
-                  <h3 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">The evening</h3>
-                  <ol className="space-y-0.5 text-sm text-muted-foreground">
+                  <SectionLabel className="mb-1">The evening</SectionLabel>
+                  <ol className="space-y-1 text-sm text-muted-foreground">
                     {view.slots.map((s) => (
                       <li key={s.id}>{s.label}</li>
                     ))}
@@ -232,16 +235,18 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
               <TabsContent value="dossier" className="mt-0 space-y-3">
                 {view.dossier.map((d) => (
                   <div key={d.cardId} className="rounded-lg border border-border p-3">
-                    <div className="text-xs font-semibold uppercase tracking-wide text-primary/80">{d.gist}</div>
+                    <SectionLabel tone="primary" as="div">
+                      {d.gist}
+                    </SectionLabel>
                     {d.details.map((det, i) => (
-                      <p key={i} className="mt-1.5 font-[family-name:var(--font-source-serif)] text-sm leading-relaxed">
+                      <p key={i} className="prose-case mt-1.5">
                         {det}
                       </p>
                     ))}
                   </div>
                 ))}
                 <div>
-                  <h3 className="mb-1 mt-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Places</h3>
+                  <SectionLabel className="mt-4 mb-1">Places</SectionLabel>
                   {view.locations.map((l) => (
                     <p key={l.id} className="mt-1 text-sm">
                       <span className="font-medium">{l.name}.</span>{" "}
@@ -252,16 +257,16 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
               </TabsContent>
               <TabsContent value="notebook" className="mt-0 space-y-2">
                 {(session?.notebook.length ?? 0) === 0 && (
-                  <p className="py-6 text-center text-sm text-muted-foreground">
+                  <EmptyState className="py-6">
                     What you learn from the suspects lands here automatically.
-                  </p>
+                  </EmptyState>
                 )}
                 {session?.notebook.map((n) => (
                   <div key={n.id} className="rounded-lg border border-border p-2.5 text-sm">
-                    <span className="mr-2 text-xs text-primary/70">
+                    <span className="block text-sm font-medium text-primary">
                       {view.suspects.find((s) => s.id === n.characterId)?.name ?? "—"}
                     </span>
-                    {n.summary}
+                    <span className="mt-0.5 block">{n.summary}</span>
                   </div>
                 ))}
               </TabsContent>
@@ -283,153 +288,6 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
           }}
         />
       )}
-    </main>
-  );
-}
-
-function AccuseDialog({
-  open,
-  onClose,
-  sessionId,
-  view,
-  notebook,
-  onVerdict,
-}: {
-  open: boolean;
-  onClose: () => void;
-  sessionId: string;
-  view: PlayerView;
-  notebook: NotebookEntry[];
-  onVerdict: (v: RevealData) => void;
-}) {
-  const [accusedId, setAccusedId] = useState<string | null>(null);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [reasoning, setReasoning] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const submit = async () => {
-    if (!accusedId) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/sessions/${sessionId}/accuse`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accusedId, selectedCardIds: [...selected], reasoning: reasoning.trim() || null }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      onVerdict(data);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle className="font-[family-name:var(--font-source-serif)] text-xl">The accusation</DialogTitle>
-        </DialogHeader>
-        <p className="text-sm text-muted-foreground">
-          One accusation. Name the killer and cite the evidence that carries it — the verdict is graded on your reasoning, not luck.
-        </p>
-
-        <div className="grid grid-cols-2 gap-2">
-          {view.suspects.map((s) => (
-            <button
-              key={s.id}
-              onClick={() => setAccusedId(s.id)}
-              className={`rounded-lg border p-2.5 text-left text-sm ${
-                accusedId === s.id ? "border-destructive bg-destructive/10" : "border-border hover:border-destructive/50"
-              }`}
-            >
-              <div className="font-medium">{s.name}</div>
-              <div className="truncate text-xs text-muted-foreground">{s.role}</div>
-            </button>
-          ))}
-        </div>
-
-        <div>
-          <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            Cite your evidence ({selected.size} selected)
-          </h3>
-          <div className="max-h-48 space-y-1.5 overflow-y-auto">
-            {notebook.length === 0 && <p className="text-sm text-muted-foreground">Your notebook is empty — a bold move.</p>}
-            {notebook.map((n) => (
-              <label key={n.id} className="flex cursor-pointer items-start gap-2 rounded-lg border border-border p-2 text-sm">
-                <input
-                  type="checkbox"
-                  className="mt-1 accent-[var(--primary)]"
-                  checked={selected.has(n.cardId)}
-                  onChange={(e) => {
-                    const next = new Set(selected);
-                    if (e.target.checked) next.add(n.cardId);
-                    else next.delete(n.cardId);
-                    setSelected(next);
-                  }}
-                />
-                <span>{n.summary}</span>
-              </label>
-            ))}
-          </div>
-        </div>
-
-        <Textarea
-          value={reasoning}
-          onChange={(e) => setReasoning(e.target.value)}
-          placeholder="Optional: state your reasoning for the record…"
-          rows={3}
-        />
-
-        {error && <p className="text-sm text-destructive">{error}</p>}
-
-        <Button variant="destructive" className="w-full" onClick={submit} disabled={!accusedId || busy}>
-          {busy ? "The room falls silent…" : accusedId ? `Accuse ${view.suspects.find((s) => s.id === accusedId)?.name}` : "Choose a suspect"}
-        </Button>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function RevealScreen({ mysteryId, reveal }: { mysteryId: string; reveal: RevealData }) {
-  const tint =
-    reveal.outcome === "win" ? "text-primary" : reveal.outcome === "partial" ? "text-yellow-500" : "text-destructive";
-  return (
-    <main className="mx-auto w-full max-w-2xl px-6 py-12">
-      <p className="text-xs uppercase tracking-widest text-muted-foreground">
-        {reveal.outcome === "win" ? "Case closed" : reveal.outcome === "partial" ? "Verdict: uneasy" : "Case lost"}
-      </p>
-      <h1 className={`mt-1 font-[family-name:var(--font-source-serif)] text-3xl font-semibold ${tint}`}>{reveal.headline}</h1>
-      <p className="mt-3 text-sm leading-relaxed text-muted-foreground">{reveal.detail}</p>
-
-      {reveal.missingStepTexts.length > 0 && (
-        <Card className="mt-5 border-yellow-500/40">
-          <CardContent className="py-4">
-            <h2 className="text-xs font-semibold uppercase tracking-wide text-yellow-500">What your case was missing</h2>
-            <ul className="mt-2 list-disc space-y-1.5 pl-5 text-sm">
-              {reveal.missingStepTexts.map((t, i) => (
-                <li key={i}>{t}</li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
-      )}
-
-      <div className="mt-8 whitespace-pre-wrap font-[family-name:var(--font-source-serif)] text-[15px] leading-relaxed">
-        {reveal.reveal}
-      </div>
-
-      <div className="mt-10 flex flex-wrap gap-3">
-        <Button asChild variant="outline">
-          <a href={`/api/mysteries/${mysteryId}/bible?download=1`}>Download the full bible (spoilers)</a>
-        </Button>
-        <Button asChild>
-          <Link href="/">Compose another mystery</Link>
-        </Button>
-      </div>
     </main>
   );
 }

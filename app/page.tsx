@@ -2,7 +2,6 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -14,6 +13,8 @@ import {
   AccordionItem,
   AccordionTrigger,
 } from "@/components/ui/accordion";
+import { OptionTile } from "@/components/option-tile";
+import { Pill } from "@/components/pill";
 
 const SETTING_PRESETS = [
   "A snowbound manor in the Scottish Highlands",
@@ -77,19 +78,14 @@ export default function NewCasePage() {
   };
 
   return (
-    <main className="mx-auto w-full max-w-3xl px-6 py-12">
-      <header className="mb-10 flex items-end justify-between">
-        <div>
-          <h1 className="font-[family-name:var(--font-source-serif)] text-4xl font-semibold tracking-tight text-primary">
-            Parlour
-          </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            A murder is composed. The logic is proven. Then you walk in and question everyone.
-          </p>
-        </div>
-        <Button variant="ghost" asChild>
-          <Link href="/cases">Case library →</Link>
-        </Button>
+    <main className="mx-auto w-full max-w-3xl px-4 py-10 sm:px-6 sm:py-14">
+      <header className="mb-10">
+        <h1 className="font-serif text-4xl font-semibold tracking-tight text-primary sm:text-5xl">
+          Parlour
+        </h1>
+        <p className="mt-2 text-base text-muted-foreground">
+          A murder is composed. The logic is proven. Then you walk in and question everyone.
+        </p>
       </header>
 
       <div className="space-y-8">
@@ -101,20 +97,11 @@ export default function NewCasePage() {
             onChange={(e) => setSettingText(e.target.value)}
             placeholder="Where does it happen?"
           />
-          <div className="mt-2 flex flex-wrap gap-1.5">
+          <div className="mt-3 flex flex-wrap gap-2">
             {SETTING_PRESETS.map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => setSettingText(p)}
-                className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
-                  settingText === p
-                    ? "border-primary bg-primary/15 text-primary"
-                    : "border-border text-muted-foreground hover:border-primary/50"
-                }`}
-              >
+              <Pill key={p} selected={settingText === p} onClick={() => setSettingText(p)}>
                 {p}
-              </button>
+              </Pill>
             ))}
           </div>
         </section>
@@ -123,18 +110,11 @@ export default function NewCasePage() {
           <section>
             <Label className="text-base">Era</Label>
             <Input className="mt-2" value={era} onChange={(e) => setEra(e.target.value)} />
-            <div className="mt-2 flex flex-wrap gap-1.5">
+            <div className="mt-3 flex flex-wrap gap-2">
               {ERAS.map((e) => (
-                <button
-                  key={e}
-                  type="button"
-                  onClick={() => setEra(e)}
-                  className={`rounded-full border px-2.5 py-0.5 text-xs ${
-                    era === e ? "border-primary bg-primary/15 text-primary" : "border-border text-muted-foreground hover:border-primary/50"
-                  }`}
-                >
+                <Pill key={e} selected={era === e} onClick={() => setEra(e)}>
                   {e}
-                </button>
+                </Pill>
               ))}
             </div>
           </section>
@@ -143,17 +123,13 @@ export default function NewCasePage() {
             <Label className="text-base">Tone</Label>
             <div className="mt-2 grid grid-cols-2 gap-2">
               {TONES.map((t) => (
-                <button
+                <OptionTile
                   key={t.id}
-                  type="button"
-                  onClick={() => setTone(t.id)}
-                  className={`rounded-lg border p-2 text-left transition-colors ${
-                    tone === t.id ? "border-primary bg-primary/10" : "border-border hover:border-primary/50"
-                  }`}
-                >
-                  <div className="text-sm font-medium">{t.label}</div>
-                  <div className="text-xs text-muted-foreground">{t.hint}</div>
-                </button>
+                  selected={tone === t.id}
+                  onSelect={() => setTone(t.id)}
+                  title={t.label}
+                  description={t.hint}
+                />
               ))}
             </div>
           </section>
@@ -163,17 +139,13 @@ export default function NewCasePage() {
           <Label className="text-base">Difficulty</Label>
           <div className="mt-2 grid gap-2 sm:grid-cols-3">
             {DIFFICULTIES.map((d) => (
-              <button
+              <OptionTile
                 key={d.id}
-                type="button"
-                onClick={() => setDifficulty(d.id)}
-                className={`rounded-lg border p-3 text-left transition-colors ${
-                  difficulty === d.id ? "border-primary bg-primary/10" : "border-border hover:border-primary/50"
-                }`}
-              >
-                <div className="text-sm font-medium">{d.label}</div>
-                <div className="mt-1 text-xs text-muted-foreground">{d.hint}</div>
-              </button>
+                selected={difficulty === d.id}
+                onSelect={() => setDifficulty(d.id)}
+                title={d.label}
+                description={d.hint}
+              />
             ))}
           </div>
         </section>
@@ -181,7 +153,7 @@ export default function NewCasePage() {
         <section>
           <div className="flex items-baseline justify-between">
             <Label className="text-base">Suspects</Label>
-            <span className="font-[family-name:var(--font-source-serif)] text-2xl text-primary">{suspects}</span>
+            <span className="font-serif text-2xl text-primary">{suspects}</span>
           </div>
           <Slider className="mt-3" min={3} max={7} step={1} value={[suspects]} onValueChange={(v) => setSuspects(v[0])} />
         </section>
@@ -199,16 +171,13 @@ export default function NewCasePage() {
                   <Label>Models</Label>
                   <div className="mt-2 flex gap-2">
                     {(["auto", "local"] as const).map((m) => (
-                      <button
+                      <OptionTile
                         key={m}
-                        type="button"
-                        onClick={() => setModelSource(m)}
-                        className={`rounded-lg border px-3 py-1.5 text-sm ${
-                          modelSource === m ? "border-primary bg-primary/10" : "border-border text-muted-foreground"
-                        }`}
-                      >
-                        {m === "auto" ? "Free cloud (auto)" : "Local Ollama only"}
-                      </button>
+                        selected={modelSource === m}
+                        onSelect={() => setModelSource(m)}
+                        title={m === "auto" ? "Free cloud (auto)" : "Local Ollama only"}
+                        className="px-3 py-1.5"
+                      />
                     ))}
                   </div>
                 </div>
@@ -218,12 +187,12 @@ export default function NewCasePage() {
         </Accordion>
 
         {error && (
-          <Card className="border-destructive/50">
-            <CardContent className="py-3 text-sm text-destructive">{error}</CardContent>
+          <Card className="bg-destructive/5 ring-destructive/40">
+            <CardContent className="py-1 text-sm text-destructive">{error}</CardContent>
           </Card>
         )}
 
-        <Button size="lg" className="w-full text-base" onClick={generate} disabled={busy || settingText.trim().length < 3}>
+        <Button size="lg" className="w-full" onClick={generate} disabled={busy || settingText.trim().length < 3}>
           {busy ? "Composing…" : "Compose the mystery"}
         </Button>
       </div>
