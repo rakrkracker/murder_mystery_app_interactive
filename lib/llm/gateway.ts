@@ -1,14 +1,17 @@
 // The single entry point for every LLM call in the app.
-// Handles: role-based provider chains, local rate limiting with priority,
-// automatic fallback on 429/5xx, robust structured output (schema-in-prompt +
-// salvage parse + one feedback retry per model), and per-attempt telemetry.
+// Handles: one pinned model per role (NO fallback chains — failures surface as
+// descriptive errors), local rate limiting with priority, pacing (background
+// calls wait out short provider 429/503s on the same pinned model), robust
+// structured output (schema-in-prompt + salvage parse + one feedback retry),
+// and per-attempt telemetry.
 
-import { generateText } from "ai";
+import { APICallError, generateText } from "ai";
 import { z } from "zod";
 import { db, tables } from "@/lib/db";
-import { chainFor, type LlmRole, type ModelRef, type ModelSource } from "./config";
+import { isProviderConfigured, modelForRole, type LlmRole, type ModelRef, type ModelSource } from "./config";
+import { classifyProviderError } from "./errors";
 import { modelFor } from "./providers";
-import { acquire, availability, exhaustDaily, penalize, type Priority } from "./rate-limiter";
+import { acquire, exhaustDaily, penalize, type Priority } from "./rate-limiter";
 
 export type CallMeta = {
   role: LlmRole;
@@ -19,17 +22,27 @@ export type CallMeta = {
   priority?: Priority;
 };
 
+export type ChatTurnMessage = { role: "user" | "assistant"; content: string };
+
 export type TextOpts = {
   system?: string;
-  prompt: string;
+  /** Plain text prompt. Provide either `prompt` or `messages`, not both. */
+  prompt?: string;
+  /** Multi-turn conversation. Provide either `prompt` or `messages`, not both. */
+  messages?: ChatTurnMessage[];
   temperature?: number;
   maxOutputTokens?: number;
+  stopSequences?: string[];
 };
 
-export class LlmExhaustedError extends Error {
-  constructor(role: LlmRole, cause: string) {
-    super(`All providers failed for role "${role}". Last error: ${cause}`);
-    this.name = "LlmExhaustedError";
+export class LlmCallError extends Error {
+  constructor(
+    public readonly role: LlmRole,
+    public readonly ref: ModelRef,
+    cause: string,
+  ) {
+    super(`LLM call failed (${role} → ${ref.provider}:${ref.model}): ${cause}`);
+    this.name = "LlmCallError";
   }
 }
 
@@ -67,10 +80,33 @@ function logCall(
   }
 }
 
-function isRetryableProviderError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /429|rate.?limit|quota|overloaded|unavailable|5\d\d|timeout|fetch failed|ECONN/i.test(msg);
+/** Fire-and-forget theater event so a waiting generation never looks frozen. */
+function emitWaitEvent(meta: CallMeta, message: string) {
+  if (!meta.mysteryId) return;
+  try {
+    db()
+      .insert(tables.generationEvents)
+      .values({ mysteryId: meta.mysteryId, step: "llm", message, level: "detail" })
+      .run();
+  } catch {
+    // Telemetry must never break a call.
+  }
 }
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Classification text: the SDK message plus the raw provider body. Google's
+ * daily 429 carries a generic ~59s retry hint in the message — only the
+ * body's quotaId ("…PerDay…" vs "…PerMinute…") tells the windows apart.
+ */
+function errorTextOf(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  return APICallError.isInstance(err) && err.responseBody ? `${msg}\n${err.responseBody}` : msg;
+}
+
+const MAX_RATE_LIMIT_WAITS = 3;
+const MAX_RATE_LIMIT_WAIT_TOTAL_MS = 4 * 60_000;
 
 async function runOnce(
   meta: CallMeta,
@@ -80,12 +116,14 @@ async function runOnce(
 ): Promise<string> {
   const startedAt = Date.now();
   try {
+    if (!opts.prompt && !opts.messages) throw new Error("TextOpts needs prompt or messages");
     const result = await generateText({
       model: modelFor(ref),
       system: opts.system,
-      prompt: opts.prompt,
+      prompt: opts.messages ?? opts.prompt!,
       temperature: opts.temperature,
       maxOutputTokens: opts.maxOutputTokens ?? 2048,
+      stopSequences: opts.stopSequences,
       maxRetries: 0,
       abortSignal: AbortSignal.timeout(90_000),
       providerOptions: {
@@ -104,45 +142,77 @@ async function runOnce(
 }
 
 /**
- * Run `fn` against each model in the role's chain until one succeeds.
- * `fn` receives the model ref and may itself make 1-2 calls (validation retry).
+ * runOnce plus pacing: background callers wait out short provider rate limits
+ * on the SAME pinned model (pacing, not a fallback chain); interactive callers
+ * fail fast so chat can return its retryable 503. Anything the wait budget
+ * can't absorb still surfaces as an error → checkpoint pause + Resume.
  */
-async function withChain<T>(
+async function runPaced(
+  meta: CallMeta,
+  ref: ModelRef,
+  opts: TextOpts,
+  attempt: number,
+): Promise<string> {
+  let waitedMs = 0;
+  for (let waits = 0; ; waits++) {
+    try {
+      return await runOnce(meta, ref, opts, attempt);
+    } catch (err) {
+      const cls = classifyProviderError(errorTextOf(err));
+      if (
+        cls.kind !== "rate-limited" ||
+        (meta.priority ?? "background") !== "background" ||
+        waits >= MAX_RATE_LIMIT_WAITS ||
+        waitedMs + cls.retryAfterMs > MAX_RATE_LIMIT_WAIT_TOTAL_MS
+      ) {
+        throw err;
+      }
+      const delayMs = cls.retryAfterMs + 1_000 + Math.random() * 2_000;
+      penalize(ref, delayMs); // concurrent callers back off in sync
+      emitWaitEvent(meta, `Rate limit from ${ref.provider}:${ref.model} — retrying in ${Math.round(delayMs / 1000)}s.`);
+      await sleep(delayMs);
+      waitedMs += delayMs;
+      // Each provider attempt spends a local slot, or the pacing math drifts.
+      await acquire(ref, meta.priority ?? "background");
+    }
+  }
+}
+
+/**
+ * Run `fn` against the role's single pinned model. `fn` may itself make 1-2
+ * calls (validation retry). Any failure is surfaced as a descriptive
+ * LlmCallError — there is deliberately no fallback to another model.
+ */
+async function withModel<T>(
   meta: CallMeta,
   fn: (ref: ModelRef, attempt: number) => Promise<T>,
 ): Promise<T> {
-  const chain = chainFor(meta.role, meta.source ?? "auto");
-  if (chain.length === 0) {
-    throw new LlmExhaustedError(meta.role, "no providers configured — add an API key to .env");
+  const ref = modelForRole(meta.role, meta.purpose, meta.source ?? "auto");
+  if (!isProviderConfigured(ref.provider)) {
+    throw new LlmCallError(meta.role, ref, `provider "${ref.provider}" is not configured — add its API key to .env`);
   }
-  let lastError = "unknown";
-  let attempt = 0;
-  for (const ref of chain) {
-    if (availability(ref) === "exhausted") continue;
-    attempt += 1;
-    try {
-      await acquire(ref, meta.priority ?? "background");
-    } catch {
-      continue; // daily budget spent → next provider
-    }
-    try {
-      return await fn(ref, attempt);
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-      if (/exceeded your current quota|billing details/i.test(lastError)) {
-        exhaustDaily(ref); // definitive daily-quota error — stop trying today
-      } else if (isRetryableProviderError(err)) {
-        penalize(ref);
-      }
-      // Fall through to the next provider for any error type: a model that
-      // can't produce valid output for this prompt shouldn't end the run.
-    }
+  try {
+    await acquire(ref, meta.priority ?? "background");
+  } catch (err) {
+    throw new LlmCallError(meta.role, ref, err instanceof Error ? err.message : String(err));
   }
-  throw new LlmExhaustedError(meta.role, lastError);
+  try {
+    return await fn(ref, 1);
+  } catch (err) {
+    const cause = err instanceof Error ? err.message : String(err);
+    const cls = classifyProviderError(errorTextOf(err));
+    if (cls.kind === "quota-daily") {
+      exhaustDaily(ref); // the provider's daily window is spent — fail fast until it resets
+    } else if (cls.kind === "rate-limited") {
+      // Brief cooldown so a burst of callers doesn't pile on.
+      penalize(ref, Math.min(cls.retryAfterMs, 60_000));
+    }
+    throw new LlmCallError(meta.role, ref, cause);
+  }
 }
 
 export async function callText(meta: CallMeta, opts: TextOpts): Promise<string> {
-  return withChain(meta, (ref, attempt) => runOnce(meta, ref, opts, attempt));
+  return withModel(meta, (ref, attempt) => runPaced(meta, ref, opts, attempt));
 }
 
 // ---------- structured output ----------
@@ -162,7 +232,7 @@ export function salvageJson(text: string): string | null {
   return null;
 }
 
-export type StructuredOpts<T> = TextOpts & { schema: z.ZodType<T> };
+export type StructuredOpts<T> = TextOpts & { prompt: string; messages?: never; schema: z.ZodType<T> };
 
 function jsonInstructions<T>(schema: z.ZodType<T>): string {
   const jsonSchema = JSON.stringify(z.toJSONSchema(schema as z.ZodType));
@@ -194,13 +264,13 @@ function tryParse<T>(schema: z.ZodType<T>, raw: string): { ok: true; value: T } 
 
 /**
  * Structured call: schema embedded in the prompt, salvage parse, and one
- * feedback retry per model before falling through to the next provider.
- * Works uniformly on every provider, including small local models.
+ * feedback retry on the pinned model. Works uniformly on every provider,
+ * including small local models.
  */
 export async function callStructured<T>(meta: CallMeta, opts: StructuredOpts<T>): Promise<T> {
   const basePrompt = opts.prompt + jsonInstructions(opts.schema);
-  return withChain(meta, async (ref, attempt) => {
-    const first = await runOnce(meta, ref, { ...opts, prompt: basePrompt }, attempt);
+  return withModel(meta, async (ref, attempt) => {
+    const first = await runPaced(meta, ref, { ...opts, prompt: basePrompt }, attempt);
     const parsed = tryParse(opts.schema, first);
     if (parsed.ok) return parsed.value;
     logCall(meta, ref, attempt, Date.now(), false, undefined, `output-validation: ${parsed.error} | raw: ${first.slice(0, 200)}`);
@@ -209,7 +279,7 @@ export async function callStructured<T>(meta: CallMeta, opts: StructuredOpts<T>)
       basePrompt +
       `\n\nYOUR PREVIOUS RESPONSE FAILED VALIDATION.\nError: ${parsed.error}\n` +
       `Previous response (truncated):\n${first.slice(0, 1500)}\n\nOutput ONLY corrected JSON.`;
-    const second = await runOnce(meta, ref, { ...opts, prompt: retryPrompt, temperature: 0.2 }, attempt);
+    const second = await runPaced(meta, ref, { ...opts, prompt: retryPrompt, temperature: 0.2 }, attempt);
     const reparsed = tryParse(opts.schema, second);
     if (reparsed.ok) return reparsed.value;
     logCall(meta, ref, attempt, Date.now(), false, undefined, `output-validation: ${reparsed.error} | raw: ${second.slice(0, 200)}`);

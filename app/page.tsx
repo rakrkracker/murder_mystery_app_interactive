@@ -27,12 +27,7 @@ const SETTING_PRESETS = [
   "A research station in the Antarctic winter",
 ];
 const ERAS = ["1890s", "1920s", "1935", "1952", "1974", "present day"];
-const TONES = [
-  { id: "classic", label: "Classic", hint: "Golden-age detective fiction" },
-  { id: "noir", label: "Noir", hint: "Hard edges, long shadows" },
-  { id: "cozy", label: "Cozy", hint: "Warm, witty, low dread" },
-  { id: "darkly comic", label: "Darkly comic", hint: "Sharp social satire" },
-];
+const TONE_PRESETS = ["classic", "noir", "cozy", "darkly comic"];
 const DIFFICULTIES = [
   { id: "easy", label: "Easy", hint: "A 3-link chain of deduction, one false trail, forthcoming suspects." },
   { id: "standard", label: "Standard", hint: "A 4-link chain, two false trails, secrets pried loose under pressure." },
@@ -121,15 +116,17 @@ export default function NewCasePage() {
 
           <section>
             <Label className="text-base">Tone</Label>
-            <div className="mt-2 grid grid-cols-2 gap-2">
-              {TONES.map((t) => (
-                <OptionTile
-                  key={t.id}
-                  selected={tone === t.id}
-                  onSelect={() => setTone(t.id)}
-                  title={t.label}
-                  description={t.hint}
-                />
+            <Input
+              className="mt-2"
+              value={tone}
+              onChange={(e) => setTone(e.target.value)}
+              placeholder="e.g. gothic and melancholy, screwball, slow-burn dread…"
+            />
+            <div className="mt-3 flex flex-wrap gap-2">
+              {TONE_PRESETS.map((t) => (
+                <Pill key={t} selected={tone === t} onClick={() => setTone(t)}>
+                  {t}
+                </Pill>
               ))}
             </div>
           </section>
@@ -192,7 +189,7 @@ export default function NewCasePage() {
           </Card>
         )}
 
-        <Button size="lg" className="w-full" onClick={generate} disabled={busy || settingText.trim().length < 3}>
+        <Button size="lg" className="w-full" onClick={generate} disabled={busy || settingText.trim().length < 3 || tone.trim().length < 2}>
           {busy ? "Composing…" : "Compose the mystery"}
         </Button>
       </div>

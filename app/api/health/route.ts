@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { generateText } from "ai";
-import { isProviderConfigured, ROLE_CHAINS, type ModelRef, type ProviderName } from "@/lib/llm/config";
+import { isProviderConfigured, ROLE_MODELS, type ModelRef, type ProviderName } from "@/lib/llm/config";
 import { modelFor } from "@/lib/llm/providers";
 
 export const dynamic = "force-dynamic";
@@ -44,14 +44,13 @@ async function probe(ref: ModelRef): Promise<ProviderHealth> {
 }
 
 export async function GET() {
-  // One representative model per provider, drawn from the role chains.
-  const seen = new Map<ProviderName, ModelRef>();
-  for (const chain of Object.values(ROLE_CHAINS)) {
-    for (const ref of chain) {
-      if (!seen.has(ref.provider)) seen.set(ref.provider, ref);
-    }
+  // Probe each distinct pinned model.
+  const seen = new Map<string, ModelRef>();
+  for (const ref of Object.values(ROLE_MODELS)) {
+    seen.set(`${ref.provider}:${ref.model}`, ref);
   }
   const results = await Promise.all([...seen.values()].map(probe));
-  const anyOk = results.some((r) => r.ok);
-  return NextResponse.json({ ok: anyOk, providers: results }, { status: anyOk ? 200 : 503 });
+  // No fallbacks: every pinned model must be healthy for the app to be healthy.
+  const allOk = results.length > 0 && results.every((r) => r.ok);
+  return NextResponse.json({ ok: allOk, providers: results }, { status: allOk ? 200 : 503 });
 }

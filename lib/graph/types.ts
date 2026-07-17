@@ -107,6 +107,18 @@ export type MethodSpec = {
   meansAccessIds: string[];
   // staged-accident only: the false narrative the scene suggests
   stagedNarrative: string | null;
+  /**
+   * What the discovery LOOKS like before the examiner contradicts it (the
+   * mystery's opening hook). Standard/hard only; null on easy and on graphs
+   * generated before this field existed.
+   */
+  apparentScene?: string | null;
+  /**
+   * When the apparent scene features a written document (a note, a letter),
+   * its verbatim text — the player must be able to read what the briefing
+   * mentions. Null when the scene has no document; absent on older graphs.
+   */
+  apparentDocumentText?: string | null;
 };
 
 // ---------- propositions ----------
@@ -184,7 +196,18 @@ export type Clue = {
 export type RevealPolicy =
   | { type: "freely" }
   | { type: "ifAskedAbout"; topics: Topic[] }
-  | { type: "underPressure"; topics: Topic[]; threshold: number }
+  | {
+      type: "underPressure";
+      topics: Topic[];
+      threshold: number;
+      /**
+       * Personal admissions (coming clean about a lie, a secret, one's own
+       * grievance) additionally require one genuinely confrontational
+       * (pressure-2) question on a relevant topic — accumulated mild doubt
+       * alone never cracks anyone open. Absent on older graphs.
+       */
+      challenge?: boolean;
+    }
   | { type: "never" };
 
 export type InfoCard = {
@@ -195,6 +218,13 @@ export type InfoCard = {
   topics: Topic[];
   policy: RevealPolicy;
   gist: string; // one-line notebook summary (naturalized)
+  /**
+   * Who this card is ABOUT. Gossip about a third party (another suspect's
+   * motive) unlocks only when the question actually concerns that person —
+   * never as a non-sequitur to a question about the holder themself.
+   * Server-side only; absent on older graphs and on subject-less cards.
+   */
+  aboutCharacterId?: string | null;
 };
 
 export type RedHerring = {
@@ -217,7 +247,12 @@ export type SolutionStep = {
 
 export type MysteryMeta = {
   title: string;
-  setting: { place: string; era: string; atmosphere: string };
+  /**
+   * `occasion` is the named event of the evening (the play performed, the
+   * dinner, the auction) — canonical world texture so chat and reveal never
+   * invent colliding names for it. Absent on older graphs.
+   */
+  setting: { place: string; era: string; atmosphere: string; occasion?: string };
   tone: string;
   difficulty: Difficulty;
   suspectCount: number;

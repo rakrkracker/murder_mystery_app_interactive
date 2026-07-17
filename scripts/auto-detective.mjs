@@ -49,12 +49,27 @@ let turns = 0;
 let deflections = 0;
 let revealedTotal = 0;
 let lastProgress = null;
+let formatViolations = 0;
+
+// A reply must be the character's spoken line only — never echoed transcript
+// framing ("DETECTIVE: …" / "DR. EVELYN REED: …").
+const checkReplyFormat = (reply, suspectName) => {
+  const tagged =
+    /(?:^|\n)\s*DETECTIVE\s*:/i.test(reply) ||
+    new RegExp(`(?:^|\\n)\\s*${suspectName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*:`, "i").test(reply);
+  if (tagged) {
+    formatViolations++;
+    console.error(`  FORMAT VIOLATION (${suspectName}): ${reply.slice(0, 140)}`);
+  }
+};
 
 for (const s of suspects) {
   console.log(`--- questioning ${s.name} ---`);
   for (const [qi, q] of QUESTIONS.entries()) {
-    // Skip late pressure rounds once the case is already made.
-    if (lastProgress?.convictionReady && qi >= 4) break;
+    // Skip late pressure rounds only once the case is FULLY made — conviction
+    // ready AND every innocent cleared (clearing a liar takes the pressure
+    // rounds; skipping them left the liar unexonerated).
+    if (lastProgress?.convictionReady && lastProgress.exonerated >= suspects.length - 1 && qi >= 4) break;
     let result;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -72,6 +87,7 @@ for (const s of suspects) {
     turns++;
     // Pace for free-tier RPM budgets (each turn is ~3 LLM calls).
     await new Promise((r) => setTimeout(r, Number(process.env.THROTTLE_MS ?? 12_000)));
+    checkReplyFormat(result.reply, s.name);
     if (result.guard.deflected) deflections++;
     revealedTotal += result.revealed.length;
     lastProgress = result.progress;
@@ -102,6 +118,7 @@ if (!session.progress.convictionReady) {
       await new Promise((r) => setTimeout(r, Number(process.env.THROTTLE_MS ?? 12_000)));
       if (!result) continue;
       turns++;
+      checkReplyFormat(result.reply, s.name);
       revealedTotal += result.revealed.length;
       lastProgress = result.progress;
       console.log(
@@ -136,6 +153,7 @@ const assertions = [
   [session.progress.exonerated === suspects.length - 1, `all innocents cleared (got ${session.progress.exonerated}/${suspects.length - 1})`],
   [revealedTotal >= 5, `meaningful notebook (${revealedTotal} cards)`],
   [verdict.reveal.length > 300, "reveal narrative present"],
+  [formatViolations === 0, `no transcript-echo replies (${formatViolations} violations)`],
 ];
 let failed = 0;
 for (const [ok, label] of assertions) {

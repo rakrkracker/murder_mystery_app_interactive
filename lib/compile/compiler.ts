@@ -66,7 +66,17 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
   const locIds = concept.locations.map((l) => uid("loc", l.name));
   const [hubLoc, murderLoc, meansLoc, quietLoc, awayLoc] = locIds;
 
-  const slots = SLOT_IDS.map((id, i) => ({ id, index: i, label: concept.eveningLabels[i] ?? `slot ${i + 1}` }));
+  // Slot labels are pure clock times. The player is never handed an authorial
+  // "evening structure" — the timeline is theirs to reconstruct from testimony
+  // — so a label is an anchor ("11:00 PM"), never a phase name; any name the
+  // concept model appends is stripped.
+  const FALLBACK_TIMES = ["7:00 PM", "7:45 PM", "8:30 PM", "9:15 PM", "10:00 PM"];
+  const slots = SLOT_IDS.map((id, i) => {
+    const raw = concept.eveningLabels[i]?.trim() ?? "";
+    const m = raw.match(/^(\d{1,2})[:.](\d{2})\s*([AaPp])\.?[Mm]\.?/) ?? raw.match(/^(\d{1,2})[:.](\d{2})/);
+    const label = m ? `${m[1]}:${m[2]}${m[3] ? ` ${m[3].toUpperCase()}M` : ""}` : FALLBACK_TIMES[i];
+    return { id, index: i, label };
+  });
 
   const meansItemId = uid("item", concept.meansItemName);
   const methodClass = concept.methodClass;
@@ -84,9 +94,12 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
   const nonLiars = shuffledInnocents.slice(liarCount);
   const witnessId = nonLiars[0] ?? null; // grounded witness — always exists (liarCount < innocents)
 
-  // Means access: killer + a mix of innocents (prefer a liar for red-herring bite).
+  // Means access: killer + a mix of innocents (prefer a liar for red-herring
+  // bite). Capped at n-1 so the list always excludes someone — a means list
+  // naming every suspect eliminates no one.
   const meansPool = [...liarIds.slice(0, 1), ...rng.shuffle([...liarIds.slice(1), ...nonLiars])];
-  const meansAccessIds = [killerId, ...meansPool.slice(0, Math.max(0, Math.min(cfg.meansHolders, n) - 1))];
+  const meansHolderCount = Math.max(2, Math.min(cfg.meansHolders, n - 1));
+  const meansAccessIds = [killerId, ...meansPool.slice(0, meansHolderCount - 1)];
   const meansExcludedIds = innocents.filter((id) => !meansAccessIds.includes(id));
   // Doc alibis: every non-liar innocent on the means list, plus the witness.
   const docAlibiIds = [...new Set([...nonLiars.filter((id) => meansAccessIds.includes(id)), witnessId].filter((x): x is string => !!x))];
@@ -218,24 +231,33 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
   let fForensic: string | null = null;
   if (needsForensic) {
     fForensic = fid();
+    // The detail contradicts the apparent scene WITHOUT restating the true
+    // method — this text sits on a turn-zero dossier card. It is OBSERVATIONS
+    // only (findings an examiner could record), never a verdict ("this was
+    // murder"): drawing the conclusion is the player's job.
     const detail =
       methodClass === "staged-accident"
-        ? `the scene was staged — this was murder, not ${concept.methodFlavor}`
+        ? `lividity had settled in a pattern inconsistent with the position in which the body was found`
         : methodClass === "delayed-action"
-          ? `the ${concept.meansItemName} was introduced during the earlier part of the evening, not at the moment of death`
-          : `the mechanism was prepared in advance during the earlier part of the evening`;
+          ? `traces show the ${concept.meansItemName} was already at work during the earlier part of the evening, well before death`
+          : `fresh tool marks show the mechanism had been interfered with during the earlier part of the evening`;
     facts.push({ id: fForensic, kind: "staging", isTrue: true, detail });
   }
 
-  // ---------- claims (each suspect's on-record account of the window) ----------
+  // ---------- claims (each suspect's on-record account of the evening) ----------
+  // Every suspect accounts for the WHOLE evening, not just the murder slot —
+  // otherwise the only clock time a character can speak is the death hour and
+  // every "walk me through your evening" answer anchors there. Liars keep
+  // their cover story internally consistent: they lie about every slot their
+  // true whereabouts would betray (the away spot), truthfully elsewhere.
   const claims: Claim[] = [];
   const claimIdsBySuspect: Record<string, string[]> = {};
   for (const id of suspectIds) {
     claimIdsBySuspect[id] = [];
-    for (const slot of window) {
+    for (const slot of SLOT_IDS) {
       const truth = placements.find((p) => p.characterId === id && p.slotId === slot)!;
       const isKillerLie = id === killerId && slot === killerActSlotId;
-      const isLiarLie = liarIds.includes(id);
+      const isLiarLie = liarIds.includes(id) && truth.locationId === awayLoc;
       const lying = isKillerLie || isLiarLie;
       const claimedLoc = isKillerLie ? quietLoc : isLiarLie ? hubLoc : truth.locationId;
       const c: Claim = {
@@ -259,6 +281,11 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
     id === victimId ? concept.victim.name : concept.suspects[suspectIds.indexOf(id)].name;
   const locName = (id: string) => concept.locations[locIds.indexOf(id)].name;
   const slotLabel = (id: string) => slots.find((s) => s.id === id)!.label;
+  // In-world span for the opportunity window — gists speak in clock times,
+  // never in compiler terms like "the critical window" (gists are shown in the
+  // player's notebook and read to the dialogue models verbatim).
+  const afterWindow = SLOT_IDS[SLOT_IDS.indexOf(window[window.length - 1] as (typeof SLOT_IDS)[number]) + 1] ?? "t5";
+  const windowSpan = `from ${slotLabel(window[0])} until ${slotLabel(afterWindow)}`;
 
   const addClue = (c: Omit<Clue, "description">) => {
     clues.push({ ...c, gist: fixArticles(c.gist), description: "" });
@@ -270,14 +297,41 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
   };
   const asked = (topics: Topic[]): RevealPolicy => ({ type: "ifAskedAbout", topics });
   const pressed = (topics: Topic[], threshold = 2): RevealPolicy => ({ type: "underPressure", topics, threshold });
+  // Personal admissions (a debunked lie, a secret, one's own grievance) sit
+  // behind the difficulty-scaled threshold AND require one genuinely
+  // confrontational question — polite corroboration requests never crack them.
+  const confessed = (topics: Topic[]): RevealPolicy => ({
+    type: "underPressure",
+    topics,
+    threshold: cfg.pressureThreshold,
+    challenge: true,
+  });
 
-  // Dossier: crime scene.
+  // Dossier: crime scene. With an apparent-scene hook (standard/hard), the
+  // scene card describes only what the discovery LOOKED like — the true
+  // mechanism stays out of turn-zero material; the examiner's forensic card
+  // carries the contradiction. A staged-accident is BY DEFINITION dressed up,
+  // so even on easy (no dealt presentation) the scene card must show the
+  // dressing, never the true method.
+  const apparentScene =
+    concept.apparentSceneFlavor ??
+    hand.presentation ??
+    (methodClass === "staged-accident" ? "a quiet scene — nothing out of place, no sign of a struggle" : null);
+  // A document the scene mentions must be readable: a briefing that says "a
+  // scrawled note lay beside the body" while the note's words exist nowhere is
+  // a dangling prop the player can never examine.
+  const apparentDocumentText = apparentScene ? (concept.apparentDocumentText?.trim() || null) : null;
+  const apparentSceneFull =
+    apparentScene && apparentDocumentText ? `${apparentScene} The note read: "${apparentDocumentText}"` : apparentScene;
+  const discoveryLabel = slotLabel("t5");
   const clueScene = addClue({
     id: "clue_scene",
     kind: "physical",
     speakerId: null,
     assertsFactIds: [fVictimBody],
-    gist: `${concept.victim.name} was found in the ${locName(murderLoc)}; death occurred around ${slotLabel(murderSlotId)} (${concept.methodFlavor}).`,
+    gist: apparentSceneFull
+      ? `${concept.victim.name} was found in the ${locName(murderLoc)} at ${discoveryLabel}; the examiner places death around ${slotLabel(murderSlotId)}. The scene as found: ${apparentSceneFull}`
+      : `${concept.victim.name} was found in the ${locName(murderLoc)} at ${discoveryLabel}; the examiner places death around ${slotLabel(murderSlotId)} (${concept.methodFlavor}).`,
   });
   const cardScene = addCard({
     id: "card_dossier_scene",
@@ -286,7 +340,9 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
     claimIds: [],
     topics: ["victim"],
     policy: { type: "freely" },
-    gist: `Crime scene: ${concept.victim.name} found in the ${locName(murderLoc)} around ${slotLabel(murderSlotId)}.`,
+    gist: apparentSceneFull
+      ? `The scene: ${concept.victim.name} found in the ${locName(murderLoc)} at ${discoveryLabel}, death around ${slotLabel(murderSlotId)} — ${apparentSceneFull}`
+      : `Crime scene: ${concept.victim.name} found in the ${locName(murderLoc)} at ${discoveryLabel}, death around ${slotLabel(murderSlotId)}.`,
   });
   void cardScene;
 
@@ -330,21 +386,41 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
     gist: `Access to the ${concept.meansItemName}: ${meansAccessIds.map(charName).join(", ")}.`,
   });
 
-  // Account card per suspect (their claimed whereabouts — given freely).
+  // Account card per suspect (their claimed whereabouts — offered when the
+  // conversation turns to the evening or the death, never volunteered cold).
+  // The gist spells out the claims: it is the notebook line the player keeps.
   const accountCardBySuspect: Record<string, string> = {};
   for (const id of suspectIds) {
+    // Compress consecutive same-place claims ("hub at 7:00, hub at 7:45" →
+    // "at the hub from 7:00 to 7:45") — the gist is the notebook line.
+    const runs: { locationId: string; from: string; to: string }[] = [];
+    for (const cid of claimIdsBySuspect[id]) {
+      const cl = claims.find((x) => x.id === cid)!;
+      const last = runs[runs.length - 1];
+      if (last && last.locationId === cl.claimedLocationId) last.to = cl.slotId;
+      else runs.push({ locationId: cl.claimedLocationId, from: cl.slotId, to: cl.slotId });
+    }
+    const claimText = runs
+      .map((r) =>
+        r.from === r.to
+          ? `at the ${locName(r.locationId)} around ${slotLabel(r.from)}`
+          : `at the ${locName(r.locationId)} from ${slotLabel(r.from)} to ${slotLabel(r.to)}`,
+      )
+      .join(", then ");
     accountCardBySuspect[id] = addCard({
       id: `card_account_${id}`,
       holder: { type: "character", characterId: id },
       clueIds: [],
       claimIds: claimIdsBySuspect[id],
-      topics: ["whereabouts"],
+      topics: ["whereabouts", "victim"],
       policy: { type: "freely" },
-      gist: `${charName(id)}'s account of the critical window.`,
+      gist: `${charName(id)} says they were ${claimText}.`,
     });
   }
 
   // Opportunity evidence: easy = a physical trace; else a grounded witness chain.
+  // The trace is NEVER freely visible at the start — evidence that places the
+  // killer at the scene must be earned, or the case is solved at turn zero.
   let cardTrace: string | null = null;
   let cardSight: string | null = null;
   if (easy || !witnessId) {
@@ -353,16 +429,28 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
       kind: "physical",
       speakerId: null,
       assertsFactIds: [fKillerOpp],
-      gist: `Physical trace places ${charName(killerId)} in the ${locName(oppLoc)} at ${slotLabel(killerActSlotId)}.`,
+      gist: `A physical trace found in the ${locName(oppLoc)} places ${charName(killerId)} there at ${slotLabel(killerActSlotId)}.`,
     });
+    const traceKeeper = witnessId ?? innocents[0];
     cardTrace = addCard({
       id: "card_trace",
-      holder: { type: "dossier" },
+      holder: { type: "character", characterId: traceKeeper },
       clueIds: [clueTrace],
       claimIds: [],
-      topics: ["weapon", "observations"],
+      topics: ["weapon", "observations", "victim"],
+      policy: asked(["observations", "weapon", "victim"]),
+      gist: `${charName(traceKeeper)} points out a trace found in the ${locName(oppLoc)}: it places ${charName(killerId)} there at ${slotLabel(killerActSlotId)}.`,
+      aboutCharacterId: killerId,
+    });
+    // The dossier keeps only an anonymized hook: no clues, no solver weight.
+    addCard({
+      id: "card_dossier_hook",
+      holder: { type: "dossier" },
+      clueIds: [],
+      claimIds: [],
+      topics: ["victim", "observations"],
       policy: { type: "freely" },
-      gist: `A trace found in the ${locName(oppLoc)} points to whoever was there at ${slotLabel(killerActSlotId)}.`,
+      gist: `An unidentified trace was found in the ${locName(oppLoc)} — someone was there around ${slotLabel(killerActSlotId)}, but it has not yet been matched to anyone.`,
     });
   } else {
     const clueSight = addClue({
@@ -379,11 +467,15 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
       claimIds: [],
       topics: ["observations", "whereabouts"],
       policy: params.difficulty === "hard" ? pressed(["observations"], 2) : asked(["observations"]),
-      gist: `${charName(witnessId)} noticed someone near the ${locName(oppLoc)} during the critical window.`,
+      gist: `${charName(witnessId)} noticed someone near the ${locName(oppLoc)} that evening.`,
+      aboutCharacterId: killerId,
     });
   }
 
-  // Documented alibis for the grounded innocents.
+  // Documented alibis for the grounded innocents. The record is a NAMED
+  // document ("the stage-door sign-in ledger", not "a written record") — a
+  // dangling anonymous document is the same defect as an unreadable note.
+  const recordName = concept.alibiRecordName?.trim() || "written record";
   const alibiCardByInnocent: Record<string, string> = {};
   for (const d of docAlibiIds) {
     const clueDoc = addClue({
@@ -391,7 +483,7 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
       kind: "document",
       speakerId: null,
       assertsFactIds: docAlibiFactIds[d],
-      gist: `Hard evidence places ${charName(d)} in the ${locName(hubLoc)} for the whole critical window.`,
+      gist: `The ${recordName} places ${charName(d)} in the ${locName(hubLoc)} ${windowSpan}.`,
     });
     alibiCardByInnocent[d] = addCard({
       id: `card_alibi_doc_${d}`,
@@ -400,7 +492,7 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
       claimIds: [],
       topics: ["whereabouts"],
       policy: asked(["whereabouts"]),
-      gist: `${charName(d)} can prove where they were.`,
+      gist: `The ${recordName} places ${charName(d)} in the ${locName(hubLoc)} ${windowSpan}.`,
     });
   }
 
@@ -424,46 +516,47 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
       claimIds: [],
       topics: ["observations"],
       policy: asked(["observations"]),
-      gist: `${charName(liar)} was seen slipping away.`,
+      gist: `${charName(sFact.witnessId)} saw ${charName(liar)} slipping toward the ${locName(awayLoc)} that evening.`,
+      aboutCharacterId: liar,
     });
 
+    // The coming-clean card carries ONLY the corrected whereabouts. The
+    // secret's substance (WHY they lied) is a separate, harder-won card — the
+    // first crack in a cover story must not dump the whole private life into
+    // the notebook.
     const clueDebunk = addClue({
       id: `clue_debunk_${liar}`,
       kind: "document",
       speakerId: null,
       assertsFactIds: debunkFactIds[liar],
-      gist: `Proof that ${charName(liar)} was really at the ${locName(awayLoc)} through the critical window.`,
-    });
-    const clueSecret = addClue({
-      id: `clue_secret_${liar}`,
-      kind: "testimony",
-      speakerId: liar,
-      assertsFactIds: [secretFactIds[liar]],
-      gist: `${charName(liar)} confesses their secret.`,
+      gist: `Proof that ${charName(liar)} was really at the ${locName(awayLoc)} ${windowSpan}.`,
     });
     debunkCardByLiar[liar] = addCard({
       id: `card_debunk_${liar}`,
       holder: { type: "character", characterId: liar },
-      clueIds: [clueDebunk, clueSecret],
+      clueIds: [clueDebunk],
       claimIds: [],
       topics: ["whereabouts", "secrets"],
-      policy: pressed(["whereabouts", "secrets"], 2),
-      gist: `${charName(liar)} comes clean about where they really were.`,
+      policy: confessed(["whereabouts", "secrets"]),
+      gist: `${charName(liar)} admits they were really at the ${locName(awayLoc)} ${windowSpan}, not the ${locName(hubLoc)} as they first said.`,
     });
 
     redHerrings.push({
       id: `rh_${liar}`,
       suspectId: liar,
-      summary: `${charName(liar)} lied about the critical window and was seen sneaking off — but for a private reason, not murder.`,
+      summary: `${charName(liar)} lied about where they were that evening and was seen sneaking off — but for a private reason, not murder.`,
       supportCardIds: [accountCardBySuspect[liar], cardSuspicion, ...(meansAccessIds.includes(liar) ? [cardMeans] : [])],
       debunkCardIds: [debunkCardByLiar[liar]],
     });
   }
 
-  // Motive gossip cards (each suspect's motive known by someone else).
+  // Motive gossip cards (each suspect's motive known by someone else). The
+  // motive substance rides in the gist — prose written from "X explains why Y
+  // resented Z" alone has nothing to say.
   for (let i = 0; i < suspectIds.length; i++) {
     const about = suspectIds[i];
     const holder = suspectIds[(i + 1) % suspectIds.length];
+    const motive = motiveNodes[i];
     addCard({
       id: `card_motive_${about}`,
       holder: { type: "character", characterId: holder },
@@ -473,18 +566,26 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
           kind: "testimony",
           speakerId: holder,
           assertsFactIds: [motiveFactIds[i]],
-          gist: `${charName(holder)} explains why ${charName(about)} had reason to resent ${concept.victim.name}.`,
+          gist: `${charName(holder)} explains why ${charName(about)} had reason to resent ${concept.victim.name}: ${motive.summary}`,
         }),
       ],
       claimIds: [],
       topics: ["relationships", "money", "victim"],
       policy: asked(["relationships", "money", "victim"]),
-      gist: `Why ${charName(about)} might have wanted ${concept.victim.name} gone.`,
+      gist: `Why ${charName(about)} might have wanted ${concept.victim.name} gone: ${motive.summary}`,
+      aboutCharacterId: about,
     });
   }
 
-  // Non-liar secrets: texture cards (why everyone acts cagey). Never essential.
-  for (const id of innocents.filter((x) => !liarIds.includes(x))) {
+  // Self-knowledge: every suspect (killer and liars included) holds their own
+  // secret and their own grievance as guarded cards. Without these, a direct
+  // question about the suspect's own life ("he wrote about YOUR début, no?")
+  // meets a knowledge vacuum the dialogue model can only fill by confabulating
+  // — with them, the character stonewalls until pressed, then owns it. Secrets
+  // and motives never drive a verdict (solver rule), so this is fair-play safe.
+  for (const id of suspectIds) {
+    const secret = secretNodes.find((s) => s.characterId === id)!;
+    const liesWithIt = liarIds.includes(id);
     addCard({
       id: `card_secret_${id}`,
       holder: { type: "character", characterId: id },
@@ -494,13 +595,42 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
           kind: "testimony",
           speakerId: id,
           assertsFactIds: [secretFactIds[id]],
-          gist: `${charName(id)} admits what they've been hiding (nothing to do with the murder).`,
+          gist: liesWithIt
+            ? `${charName(id)} confesses why they lied about that evening: ${secret.summary}`
+            : `${charName(id)} admits what they've been hiding: ${secret.summary}`,
         }),
       ],
       claimIds: [],
       topics: ["secrets"],
-      policy: pressed(["secrets"], 2),
-      gist: `${charName(id)} is hiding something personal.`,
+      policy: confessed(["secrets"]),
+      gist: `${charName(id)} is hiding something personal: ${secret.summary}`,
+    });
+  }
+
+  // Own-grievance cards: the suspect can acknowledge their grudge against the
+  // victim once genuinely pressed on it — acknowledging a grievance while
+  // denying the act is what a real suspect does, and it removes the vacuum
+  // that made models invent motives when the detective asserted one.
+  for (let i = 0; i < suspectIds.length; i++) {
+    const id = suspectIds[i];
+    const motive = motiveNodes[i];
+    addCard({
+      id: `card_ownmotive_${id}`,
+      holder: { type: "character", characterId: id },
+      clueIds: [
+        addClue({
+          id: `clue_ownmotive_${id}`,
+          kind: "testimony",
+          speakerId: id,
+          assertsFactIds: [motiveFactIds[i]],
+          gist: `${charName(id)} owns to their grievance against ${concept.victim.name}: ${motive.summary}`,
+        }),
+      ],
+      claimIds: [],
+      topics: ["relationships", "money", "victim"],
+      policy: confessed(["relationships", "money", "victim"]),
+      gist: `${charName(id)} acknowledges a grievance against ${concept.victim.name}: ${motive.summary}`,
+      aboutCharacterId: id,
     });
   }
 
@@ -521,11 +651,33 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
   }
 
   // ---------- assemble ----------
+  // Location hints are concept-authored texture, but access truth belongs to
+  // the compiler (the means list). A hint that says who may enter a place
+  // ("accessible only to the stage manager and Perry") ships exactly the
+  // invented practical lore the chat rules ban — and can contradict the means
+  // facts. Strip any clause that names a character or claims exclusive access.
+  const hintNameTokens = new Set(
+    [concept.victim.name, ...concept.suspects.map((s) => s.name)]
+      .flatMap((n) => n.toLowerCase().split(/[^a-z']+/))
+      .filter((t) => t.length >= 3),
+  );
+  const sanitizeHint = (hint: string): string => {
+    const parts = hint.split(/[,;]/).map((p) => p.trim()).filter(Boolean);
+    const kept = parts.filter((p) => {
+      const lower = p.toLowerCase();
+      const namesCharacter = lower.split(/[^a-z']+/).some((t) => hintNameTokens.has(t));
+      const accessClaim = /\bonly\b/.test(lower) && /\b(access|accessible|enter|key|keys|allowed|permitted|use[ds]?)\b/.test(lower);
+      return !namesCharacter && !accessClaim;
+    });
+    const result = (kept.length ? kept : parts.slice(0, 1)).join(", ");
+    return /[.!?]$/.test(result) ? result : `${result}.`;
+  };
+
   const graph: MysteryGraph = {
     version: 1,
     meta: {
       title: concept.title,
-      setting: concept.setting,
+      setting: { ...concept.setting, ...(concept.occasion?.trim() ? { occasion: concept.occasion.trim() } : {}) },
       tone: params.tone,
       difficulty: params.difficulty,
       suspectCount: n,
@@ -549,6 +701,8 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
       opportunityWindow: window,
       meansAccessIds,
       stagedNarrative: methodClass === "staged-accident" ? concept.methodFlavor : null,
+      apparentScene,
+      apparentDocumentText,
     },
     characters: [
       {
@@ -580,7 +734,7 @@ export function compileGraph(concept: Concept, hand: StructureHand, params: Comp
         demeanor: "",
       })),
     ],
-    locations: concept.locations.map((l, i) => ({ id: locIds[i], name: l.name, hint: l.hint, description: "" })),
+    locations: concept.locations.map((l, i) => ({ id: locIds[i], name: l.name, hint: sanitizeHint(l.hint), description: "" })),
     slots,
     items: [
       {

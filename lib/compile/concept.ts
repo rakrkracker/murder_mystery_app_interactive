@@ -40,6 +40,30 @@ export const conceptSchema = z.object({
     .min(3)
     .max(7),
   methodFlavor: z.string().min(3).max(700),
+  apparentSceneFlavor: z
+    .string()
+    .min(10)
+    .max(500)
+    .nullable()
+    .default(null)
+    .describe("what the death scene APPEARS to be at discovery, before the examiner contradicts it — null when the request carries no apparent-scene pattern"),
+  apparentDocumentText: z
+    .string()
+    .min(3)
+    .max(400)
+    .nullable()
+    .default(null)
+    .describe("verbatim text of any note/letter the apparent scene mentions (one or two short plain sentences, in the victim's apparent hand) — null when the scene features no written document"),
+  occasion: z
+    .string()
+    .max(200)
+    .default("")
+    .describe("the named event of the evening everyone attended (the play performed, the dinner, the auction) — a proper name people would say aloud"),
+  alibiRecordName: z
+    .string()
+    .max(200)
+    .default("")
+    .describe("the written record kept at this venue that fixes people's comings and goings (sign-in ledger, rehearsal log, order book) — bare noun phrase, no leading article"),
   meansItemName: z.string().min(2).max(300),
   locations: z
     .array(
@@ -52,7 +76,7 @@ export const conceptSchema = z.object({
   eveningLabels: z
     .array(z.string().min(2).max(100))
     .length(5)
-    .describe("labels for the five time slots, e.g. '7:30 PM — drinks'"),
+    .describe("five chronological clock times for the evening's slots, times only, e.g. '7:30 PM'"),
 });
 
 export type Concept = z.infer<typeof conceptSchema> & { methodClass: MethodClass };
@@ -74,6 +98,10 @@ export function syntheticConcept(suspectCount: number, hand: StructureHand): Con
     })),
     methodClass: hand.methodClass,
     methodFlavor: "test method",
+    apparentSceneFlavor: hand.presentation ? `the scene appears innocent: ${hand.presentation}` : null,
+    apparentDocumentText: hand.presentation?.includes("suicide") ? "I can carry it no further. Forgive me." : null,
+    occasion: "the Harvest Dinner",
+    alibiRecordName: "kitchen duty roster",
     meansItemName: "test means",
     locations: [
       { name: "Drawing Room", hint: "hub" },

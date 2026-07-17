@@ -54,6 +54,27 @@ export const SECRET_ARCHETYPES = [
   "a secret plan to leave — a ticket already bought",
 ] as const;
 
+// Apparent-scene presentations: what the discovery LOOKS like before the
+// examiner's findings contradict it. The hook of the mystery — the death
+// should open seeming innocent, impossible, or misdated. Keyed by the method
+// classes that carry a staging/forensic layer (immediate-contact has none and
+// is dealt only on easy).
+export const PRESENTATIONS: Partial<Record<MethodClass, readonly string[]>> = {
+  "staged-accident": [
+    "the scene was arranged to read as a tragic accident — everything in its place, nothing to suggest another hand",
+    "the scene was dressed as a suicide, complete and convincing at first look",
+    "the scene suggests a natural death — as if the victim's health simply gave out",
+  ],
+  "delayed-action": [
+    "at the apparent moment of death, every single suspect was demonstrably somewhere accounted for — no one could have done it",
+    "the victim was seen alive and well by everyone long after the poison or tampering must have been at work",
+  ],
+  "trap-remote": [
+    "the room was sealed from the inside — by every appearance, no one entered or left",
+    "the fatal failure looks like pure mechanical accident; no one was anywhere near when it happened",
+  ],
+} as const;
+
 export type StructureHand = {
   murderStructure: string;
   twist: string;
@@ -61,16 +82,29 @@ export type StructureHand = {
   motiveArchetypes: string[]; // one per suspect
   secretArchetypes: string[]; // one per suspect
   methodClass: MethodClass;
+  /** Apparent-scene pattern (standard/hard). Null = plain presentation (easy). */
+  presentation: string | null;
 };
 
 export type DifficultyConfig = {
   /** Minimum cards in the conviction chain (no-shortcut floor). */
   chainMin: number;
   redHerrings: number;
-  /** How many characters (incl. killer) had access to the means item. */
+  /**
+   * How many characters (incl. killer) had access to the means item. The
+   * compiler additionally caps this at suspectCount - 1 so the means list
+   * always excludes someone — a list naming every suspect eliminates no one.
+   */
   meansHolders: number;
   /** How many essential cards sit behind underPressure. */
   pressureEssentials: number;
+  /**
+   * Cumulative pressure a personal admission (coming clean about a lie, a
+   * secret, one's own grievance) requires. These cards additionally require
+   * one genuinely confrontational (pressure-2) question on a relevant topic —
+   * repeated mild doubt never cracks anyone open.
+   */
+  pressureThreshold: number;
   methodClasses: MethodClass[];
 };
 
@@ -80,6 +114,7 @@ export const DIFFICULTY: Record<Difficulty, DifficultyConfig> = {
     redHerrings: 1,
     meansHolders: 2,
     pressureEssentials: 0,
+    pressureThreshold: 2,
     methodClasses: ["immediate-contact", "staged-accident"],
   },
   standard: {
@@ -87,25 +122,32 @@ export const DIFFICULTY: Record<Difficulty, DifficultyConfig> = {
     redHerrings: 2,
     meansHolders: 3,
     pressureEssentials: 1,
-    methodClasses: ["immediate-contact", "staged-accident", "delayed-action"],
+    pressureThreshold: 3,
+    // No plain immediate-contact above easy: every standard/hard mystery
+    // opens with an apparent-scene hook, which needs a staging layer.
+    methodClasses: ["staged-accident", "delayed-action"],
   },
   hard: {
     chainMin: 5,
     redHerrings: 2,
     meansHolders: 3,
     pressureEssentials: 2,
+    pressureThreshold: 4,
     methodClasses: ["delayed-action", "trap-remote", "staged-accident"],
   },
 };
 
 export function dealHand(rng: Rng, difficulty: Difficulty, suspectCount: number): StructureHand {
   const cfg = DIFFICULTY[difficulty];
+  const methodClass = rng.pick(cfg.methodClasses);
+  const presentations = PRESENTATIONS[methodClass];
   return {
     murderStructure: rng.pick(MURDER_STRUCTURES),
     twist: rng.pick(TWISTS),
     relationshipWeb: rng.pick(RELATIONSHIP_WEBS),
     motiveArchetypes: rng.shuffle(MOTIVE_ARCHETYPES).slice(0, suspectCount),
     secretArchetypes: rng.shuffle(SECRET_ARCHETYPES).slice(0, suspectCount),
-    methodClass: rng.pick(cfg.methodClasses),
+    methodClass,
+    presentation: difficulty !== "easy" && presentations ? rng.pick(presentations) : null,
   };
 }

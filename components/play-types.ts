@@ -20,11 +20,15 @@ export type Progress = {
   convictionReady: boolean;
 };
 
+export type TimelineEntry = { kind: "anchor" | "claim" | "admission"; text: string };
+export type TimelineSlot = { id: string; time: string; entries: TimelineEntry[] };
+
 export type SessionData = {
   status: "active" | "solved" | "failed";
   messages: Message[];
   notebook: NotebookEntry[];
   progress: Progress | null;
+  timeline: TimelineSlot[] | null;
   reveal?: RevealData | null;
 };
 

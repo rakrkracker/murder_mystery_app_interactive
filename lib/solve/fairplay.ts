@@ -116,7 +116,29 @@ export function verifyFairPlay(g: MysteryGraph, roles: DesignedRoles): FairPlayR
     else if (card.policy.type === "never") problems.push(`essential card ${id} is unobtainable`);
   }
 
-  // 5. Red herrings mislead, then resolve.
+  // 5. No turn-zero spoiler: nothing freely visible at the start (dossier +
+  // freely) may place the killer inside the opportunity window, report a
+  // sighting of them there, or carry their claims — that evidence must be
+  // earned in play or the case is pre-solved before the first question.
+  for (const card of g.cards) {
+    if (card.holder.type !== "dossier" || card.policy.type !== "freely") continue;
+    const clues = card.clueIds.map((id) => g.clues.find((c) => c.id === id)!).filter(Boolean);
+    const implicates = clues.some((clue) =>
+      clue.assertsFactIds.some((fid) => {
+        const f = g.facts.find((f) => f.id === fid)!;
+        return (
+          (f.kind === "placement" && f.characterId === killerId && g.method.opportunityWindow.includes(f.slotId)) ||
+          (f.kind === "sighting" && f.subjectId === killerId && g.method.opportunityWindow.includes(f.slotId))
+        );
+      }),
+    );
+    const killerClaims = card.claimIds.some((id) => g.claims.find((c) => c.id === id)?.speakerId === killerId);
+    if (implicates || killerClaims) {
+      problems.push(`turn-zero spoiler: freely-visible dossier card ${card.id} implicates the killer before play begins`);
+    }
+  }
+
+  // 6. Red herrings mislead, then resolve.
   const dossier = obtainable.filter((c) => c.holder.type === "dossier");
   for (const rh of g.redHerrings) {
     const support = rh.supportCardIds.map((id) => cardById.get(id)!).filter(Boolean);
@@ -140,6 +162,12 @@ export function buildSolutionSteps(g: MysteryGraph, roles: DesignedRoles): Solut
   const locName = (id: string) => g.locations.find((l) => l.id === id)?.name ?? id;
   const slotLabel = (id: string) => g.slots.find((s) => s.id === id)?.label ?? id;
   const item = g.items.find((i) => i.id === g.method.meansItemId)!;
+  // Step texts are player-visible (reveal, accusation verdict): speak in clock
+  // times, not in compiler terms like "the critical window".
+  const w = g.method.opportunityWindow;
+  const lastW = g.slots.find((s) => s.id === w[w.length - 1]);
+  const afterW = g.slots.find((s) => s.index === (lastW?.index ?? g.slots.length - 2) + 1) ?? g.slots[g.slots.length - 1];
+  const windowSpan = `from ${slotLabel(w[0])} until ${afterW.label}`;
   const steps: SolutionStep[] = [];
   let n = 0;
   const add = (kind: SolutionStep["kind"], subjectId: string, text: string, requiredCardIds: string[]) =>
@@ -150,10 +178,10 @@ export function buildSolutionSteps(g: MysteryGraph, roles: DesignedRoles): Solut
     add(
       "opportunity",
       g.meta.victimId,
-      `Establish when the deed was really done: ${
+      `Read the examiner's findings for what they mean: ${
         g.facts.find((f) => f.kind === "staging")?.kind === "staging"
           ? (g.facts.find((f) => f.kind === "staging") as Extract<(typeof g.facts)[number], { kind: "staging" }>).detail
-          : "the critical window"
+          : "the scene is not what it first appeared"
       }.`,
       [forensicCard.id],
     );
@@ -173,7 +201,7 @@ export function buildSolutionSteps(g: MysteryGraph, roles: DesignedRoles): Solut
         )} — nowhere near the ${locName(g.method.opportunityLocationId)}`
       : cards.includes("card_means_list")
         ? `they never had access to the ${item.name}`
-        : `hard evidence places them elsewhere for the whole critical window`;
+        : `hard evidence places them elsewhere ${windowSpan}`;
     add("exonerate", innocentId, `Clear ${name(innocentId)}: ${via}.`, cards);
   }
 
@@ -194,7 +222,7 @@ export function buildSolutionSteps(g: MysteryGraph, roles: DesignedRoles): Solut
     roles.killerId,
     `Place ${name(roles.killerId)} at the ${locName(g.method.opportunityLocationId)} at ${slotLabel(
       roles.killerActSlotId,
-    )} — inside the critical window.`,
+    )} — the very place and hour in question.`,
     oppCards,
   );
 

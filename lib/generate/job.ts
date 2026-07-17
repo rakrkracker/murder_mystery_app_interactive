@@ -11,6 +11,7 @@ import type { Difficulty, MysteryGraph } from "@/lib/graph/types";
 import { callStructured, type CallMeta } from "@/lib/llm/gateway";
 import type { ModelSource } from "@/lib/llm/config";
 import {
+  BRIEFING_CARD_IDS,
   briefingPrompt,
   briefingSchema,
   characterProsePrompt,
@@ -24,14 +25,22 @@ import {
   worldProsePrompt,
   worldProseSchema,
 } from "@/prompts/naturalize";
-import { conceptPrompt, conceptSelectionPrompt, conceptSelectionSchema } from "@/prompts/concept";
+import {
+  conceptPrompt,
+  conceptSelectionPrompt,
+  conceptSelectionSchema,
+  motiveCoherencePrompt,
+  motiveCoherenceSchema,
+} from "@/prompts/concept";
 import { neutralityJudgePrompt, neutralityJudgeSchema } from "@/prompts/judge";
+import { accusationFraming, coverageGaps, interpretiveLanguage, stagingLanguage, ticViolations } from "./validators";
+import { shingles } from "@/lib/text";
 import { assembleBible } from "./bible";
 
 export const genParamsSchema = z.object({
   settingText: z.string().min(3).max(300),
   era: z.string().min(2).max(80).default("1930s"),
-  tone: z.string().min(2).max(60).default("classic"),
+  tone: z.string().min(2).max(120).default("classic"),
   difficulty: z.enum(["easy", "standard", "hard"]).default("standard"),
   suspectCount: z.number().int().min(3).max(7).default(4),
   seed: z.number().int().nonnegative(),
@@ -166,6 +175,111 @@ async function runGeneration(mysteryId: string): Promise<void> {
       chosen = candidates[Math.min(pick.chosenIndex, candidates.length - 1)];
       emit(mysteryId, "concept", `Chose “${chosen.title}”: ${pick.reason}`, "detail");
     }
+
+    // Scene discipline (deterministic): the apparent scene must be a pure
+    // tableau (no interpretation — the player draws conclusions) and the
+    // method flavor pure mechanism (no staging language — that belongs to the
+    // apparent scene). One targeted fix-up call repairs just these fields.
+    const sceneIssues = (c: { methodFlavor: string; apparentSceneFlavor: string | null }): string | null => {
+      const issues = [
+        c.apparentSceneFlavor ? interpretiveLanguage(c.apparentSceneFlavor) : null,
+        hand.methodClass === "staged-accident" ? stagingLanguage(c.methodFlavor) : null,
+      ].filter((x): x is string => !!x);
+      return issues.length ? issues.join("; ") : null;
+    };
+    const issues = sceneIssues(chosen);
+    if (issues) {
+      emit(mysteryId, "concept", `Tightening the scene wording (${issues})…`, "detail");
+      try {
+        const fixed = await callStructured(meta("concept-scene-fix"), {
+          prompt: `Rewrite two fields of a murder mystery concept, keeping the same story facts (same means, same intended first impression).
+
+CURRENT methodFlavor: ${chosen.methodFlavor}
+CURRENT apparentSceneFlavor: ${chosen.apparentSceneFlavor ?? "null"}
+
+PROBLEM: ${issues}
+
+RULES:
+- methodFlavor: one sentence — how death ACTUALLY occurred, mechanism only; no staging or appearance language.
+- apparentSceneFlavor: one sentence — the scene exactly as found: objects, positions, marks. Pure observation; no interpretive words ("appearing to", "seemed", "perhaps", "as if"), no cause of death stated as fact, no mention of the true method or murder. Return null only if it was null.`,
+          schema: z.object({
+            methodFlavor: z.string().min(3).max(700),
+            apparentSceneFlavor: z.string().min(10).max(500).nullable(),
+          }),
+          temperature: 0.6,
+        });
+        if (!sceneIssues(fixed) && (chosen.apparentSceneFlavor === null) === (fixed.apparentSceneFlavor === null)) {
+          chosen = { ...chosen, methodFlavor: fixed.methodFlavor, apparentSceneFlavor: fixed.apparentSceneFlavor };
+        } else {
+          emit(mysteryId, "concept", `Kept original scene wording (fix-up still failed: ${sceneIssues(fixed) ?? "dropped the apparent scene"})`, "warn");
+        }
+      } catch {
+        emit(mysteryId, "concept", "Kept original scene wording (fix-up call failed)", "warn");
+      }
+    }
+
+    // A written thing shown at the scene must be readable: the briefing will
+    // mention "a scrawled note", so its words have to exist somewhere the
+    // player can reach. One targeted call drafts the missing text.
+    const mentionsDocument = (s: string | null) => !!s && /\b(note|letter|telegram|scrawl\w*|scribbl\w*|writ(?:ten|ing))\b/i.test(s);
+    if (mentionsDocument(chosen.apparentSceneFlavor) && !chosen.apparentDocumentText?.trim()) {
+      emit(mysteryId, "concept", "The scene shows written matter — drafting its text…", "detail");
+      try {
+        const doc = await callStructured(meta("concept-note-text"), {
+          prompt: `A death scene in a mystery mentions written matter. Supply the verbatim text of that document: one or two short, plain sentences, era-true (${chosen.setting.era}), in the apparent hand of the victim, ${chosen.victim.name} (${chosen.victim.role}). It must fit the impression the scene gives. Do not name any other person; do not mention murder.
+
+SCENE AS FOUND: ${chosen.apparentSceneFlavor}`,
+          schema: z.object({ apparentDocumentText: z.string().min(3).max(400) }),
+          temperature: 0.7,
+        });
+        chosen = { ...chosen, apparentDocumentText: doc.apparentDocumentText };
+      } catch {
+        emit(mysteryId, "concept", "Note-text call failed — the scene card will omit the document's wording", "warn");
+      }
+    }
+
+    // Motive ↔ victim coherence (soft judge, one targeted rewrite per flag):
+    // an archetype implemented as something this victim could not actually do
+    // ("publish a review" when the victim is the lead actor) poisons the
+    // motive card, the suspect persona, AND the reveal. Best-effort — a judge
+    // outage keeps the concept as-is, and one failed rewrite must not abort
+    // the others (a rate-limited fix call once discarded a caught flag here).
+    let coherenceFlags: z.infer<typeof motiveCoherenceSchema>["incoherent"] = [];
+    try {
+      const coherence = await callStructured(
+        { ...meta("motive-coherence"), role: "judge" },
+        { prompt: motiveCoherencePrompt(chosen), schema: motiveCoherenceSchema, temperature: 0 },
+      );
+      coherenceFlags = coherence.incoherent;
+    } catch {
+      emit(mysteryId, "concept", "Motive coherence check skipped (judge unavailable)", "warn");
+    }
+    for (const flag of coherenceFlags) {
+      const suspect = chosen.suspects[flag.suspectIndex];
+      if (!suspect) continue;
+      emit(mysteryId, "concept", `Reworking ${suspect.name}'s motive (${flag.problem})…`, "detail");
+      try {
+        const fixed = await callStructured(meta("motive-fix"), {
+          prompt: `Rewrite one suspect's motive in a murder mystery concept so it is something THIS victim could credibly have done, using leverage the victim actually holds.
+
+THE VICTIM: ${chosen.victim.name}, ${chosen.victim.role}. What made them dangerous to know: ${chosen.victim.why}
+THE SUSPECT: ${suspect.name}, ${suspect.role}. Relationship: ${suspect.relationshipToVictim}
+CURRENT MOTIVE: ${suspect.motiveSeed}
+PROBLEM: ${flag.problem}
+
+Keep the same kind of grievance and the same stakes; keep it SPECIFIC (sums, dates, promises broken); change only what the victim is doing so it fits their role.`,
+          schema: z.object({ motiveSeed: z.string().min(3).max(800) }),
+          temperature: 0.7,
+        });
+        chosen = {
+          ...chosen,
+          suspects: chosen.suspects.map((s, i) => (i === flag.suspectIndex ? { ...s, motiveSeed: fixed.motiveSeed } : s)),
+        };
+      } catch {
+        emit(mysteryId, "concept", `Kept ${suspect.name}'s motive as written (rework call failed)`, "warn");
+      }
+    }
+
     emit(mysteryId, "concept", `Concept locked: “${chosen.title}” — ${chosen.setting.place}, ${chosen.setting.era}.`);
     cp.hand = hand;
     cp.concept = { ...chosen, methodClass: hand.methodClass };
@@ -215,11 +329,18 @@ async function runGeneration(mysteryId: string): Promise<void> {
     for (const [i, c] of suspects.entries()) {
       if (done.has(c.id)) continue;
       emit(mysteryId, "characters", `Giving ${c.name} a voice… (${i + 1}/${suspects.length})`);
-      const prose = await callStructured(meta("character-voice"), {
-        prompt: characterProsePrompt(g, c.id, capsule),
-        schema: characterProseSchema,
-        temperature: 0.85,
-      });
+      const { value: prose, warning } = await withContentRetry(
+        (feedback) =>
+          callStructured(meta("character-voice"), {
+            prompt: characterProsePrompt(g, c.id, capsule) + (feedback ? `\n\nPREVIOUS ATTEMPT FAILED: ${feedback}` : ""),
+            schema: characterProseSchema,
+            temperature: 0.85,
+          }),
+        // personality/bio/demeanor are narration, not speech — the voiceSheet
+        // is the one place tics belong (as instructions).
+        (v) => ticViolations(`${v.personality} ${v.bio} ${v.demeanor}`, capsule, "plain"),
+      );
+      if (warning) emit(mysteryId, "characters", `${c.name}: kept draft with a style warning (${warning})`, "warn");
       Object.assign(c, prose);
       done.add(c.id);
       cp.doneCharacterIds = [...done];
@@ -244,7 +365,9 @@ async function runGeneration(mysteryId: string): Promise<void> {
           ...g.locations.filter((l) => !v.locations.some((x) => x.id === l.id)),
           ...g.items.filter((i) => !v.items.some((x) => x.id === i.id)),
         ];
-        return missing.length ? `missing ids: ${missing.map((m) => m.id).join(", ")}` : null;
+        if (missing.length) return `missing ids: ${missing.map((m) => m.id).join(", ")}`;
+        const allProse = [...v.locations, ...v.items].map((x) => x.description).join(" ");
+        return ticViolations(allProse, capsule, "plain");
       },
     );
     for (const l of value.locations) {
@@ -262,11 +385,36 @@ async function runGeneration(mysteryId: string): Promise<void> {
   // ---- 6. clue descriptions ----
   if (cp.step === "clues") {
     const pending = g.clues.filter((c) => !c.description);
+    // Per-clue checks, shared by the batch validator and the per-clue salvage
+    // pass so one weak rewrite never drags a whole batch down to fallbacks.
+    const clueErrors = (clue: MysteryGraph["clues"][number], description: string): string[] => {
+      const errors: string[] = [];
+      const speakerName = clue.speakerId ? g.characters.find((c) => c.id === clue.speakerId)!.name : "";
+      const leaks = nameLeaks(g, description, clue.gist + " " + speakerName);
+      if (leaks.length) errors.push(`mentions ${leaks.join(", ")} not present in the gist`);
+      if (/\b(killer|murderer)\b/i.test(description)) errors.push(`uses killer/murderer`);
+      // Register discipline: written evidence is plain; testimony may carry
+      // at most one of any tic.
+      const tics = ticViolations(description, capsule, clue.kind === "testimony" ? "voice" : "plain");
+      if (tics) errors.push(tics);
+      // Positive coverage: the gist's names, places, times, and figures must
+      // survive the rewrite — a clean but empty rewrite is a bug. Testimony
+      // speaks in first person, so the speaker's own name is exempt.
+      const gaps = coverageGaps({
+        gist: clue.gist,
+        description,
+        characterNames: g.characters.filter((c) => c.id !== clue.speakerId).map((c) => c.name),
+        strictEntities: [...g.locations.map((l) => l.name), ...g.slots.map((s) => s.label), ...g.items.map((it) => it.name)],
+      });
+      if (gaps) errors.push(gaps);
+      return errors;
+    };
+
     const batches: string[][] = [];
     for (let i = 0; i < pending.length; i += 6) batches.push(pending.slice(i, i + 6).map((c) => c.id));
     for (const [bi, batch] of batches.entries()) {
       emit(mysteryId, "clues", `Writing evidence ${bi * 6 + 1}–${Math.min((bi + 1) * 6, pending.length)} of ${pending.length}…`);
-      const { value, warning } = await withContentRetry(
+      const { value } = await withContentRetry(
         (feedback) =>
           callStructured(meta("clue-prose"), {
             prompt: clueProsePrompt(g, batch, capsule) + (feedback ? `\n\nPREVIOUS ATTEMPT FAILED: ${feedback}` : ""),
@@ -283,21 +431,40 @@ async function runGeneration(mysteryId: string): Promise<void> {
               errors.push(`missing id ${id}`);
               continue;
             }
-            const speaker = clue.speakerId ? g.characters.find((c) => c.id === clue.speakerId)!.name : "";
-            const leaks = nameLeaks(g, out.description, clue.gist + " " + speaker);
-            if (leaks.length) errors.push(`${id}: mentions ${leaks.join(", ")} not present in the gist`);
-            if (/\b(killer|murderer)\b/i.test(out.description)) errors.push(`${id}: uses killer/murderer`);
+            for (const e of clueErrors(clue, out.description)) errors.push(`${id}: ${e}`);
           }
           return errors.length ? errors.join("; ") : null;
         },
       );
+      // Apply per clue: keep clean rewrites, salvage each failing clue with
+      // one focused single-clue call, and only then fall back to the gist
+      // (player-safe by construction — no meta-language in gists).
       for (const id of batch) {
         const clue = g.clues.find((c) => c.id === id)!;
         const out = value.clues.find((x) => x.id === id);
-        // Fall back to the compiler's gist rather than block the run.
-        clue.description = out && !warning ? out.description : out?.description || clue.gist;
+        if (out && clueErrors(clue, out.description).length === 0) {
+          clue.description = out.description;
+          continue;
+        }
+        const problem = out ? clueErrors(clue, out.description).join("; ") : "the previous attempt omitted this id";
+        try {
+          const single = await callStructured(meta("clue-prose"), {
+            prompt: clueProsePrompt(g, [id], capsule) + `\n\nPREVIOUS ATTEMPT FAILED: ${problem}`,
+            schema: clueProseSchema,
+            temperature: 0.7,
+            maxOutputTokens: 1200,
+          });
+          const sOut = single.clues.find((x) => x.id === id);
+          if (sOut && clueErrors(clue, sOut.description).length === 0) {
+            clue.description = sOut.description;
+            continue;
+          }
+        } catch {
+          // provider failure on the salvage call — the gist fallback below still ships
+        }
+        clue.description = clue.gist;
+        emit(mysteryId, "clues", `Kept plain wording for ${id} (${problem})`, "warn");
       }
-      if (warning) emit(mysteryId, "clues", `Kept safe fallback for one batch (${warning})`, "warn");
       saveCheckpoint(mysteryId, cp);
     }
     cp.step = "briefing";
@@ -320,7 +487,35 @@ async function runGeneration(mysteryId: string): Promise<void> {
       },
       (v) => {
         const missing = suspects.filter((c) => !v.briefing.includes(c.name.split(" ")[0]));
-        return missing.length ? `briefing must mention every suspect; missing: ${missing.map((c) => c.name).join(", ")}` : null;
+        if (missing.length) return `briefing must mention every suspect; missing: ${missing.map((c) => c.name).join(", ")}`;
+        const tics = ticViolations(`${v.briefing} ${v.victimProfile}`, capsule, "plain");
+        if (tics) return tics;
+        // Observation floor: the briefing reports, it never concludes — naming
+        // the death's nature or interpreting the scene is the player's job.
+        const verdict = v.briefing.match(/\b(murder(?:er|ed|ous)?|homicide|suicide|foul play|staged|arranged after death)\b/i);
+        if (verdict) return `remove the conclusion "${verdict[0]}" — the briefing reports observations only, never the nature of the death`;
+        const interp = interpretiveLanguage(v.briefing);
+        if (interp) return `in the briefing: ${interp}`;
+        // Leak floor: the briefing must not reproduce evidence the player has
+        // not earned (anything beyond the allowlisted scene/hook/forensic
+        // cards). Entity names appear legitimately on both sides (the cast
+        // list, the scene), so split on them before shingling — only actual
+        // evidential phrasing counts as overlap.
+        const entityNames = [...g.characters.map((c) => c.name), ...g.locations.map((l) => l.name)];
+        const segmentShingles = (text: string): string[] => {
+          let segments = [text];
+          for (const name of entityNames) segments = segments.flatMap((s) => s.split(name));
+          return segments.flatMap((s) => shingles(s, 4));
+        };
+        const briefingShingles = new Set(segmentShingles(`${v.briefing} ${v.victimProfile}`));
+        for (const card of g.cards) {
+          if (BRIEFING_CARD_IDS.includes(card.id)) continue;
+          const texts = [card.gist, ...card.clueIds.map((id) => g.clues.find((c) => c.id === id)?.gist ?? "")];
+          if (texts.some((t) => segmentShingles(t).some((sh) => briefingShingles.has(sh)))) {
+            return `the briefing reproduces evidence the player has not discovered yet (card ${card.id}) — describe only the scene, the cast, and the initial examination`;
+          }
+        }
+        return null;
       },
     );
     if (warning) emit(mysteryId, "briefing", warning, "warn");
@@ -365,7 +560,14 @@ async function runGeneration(mysteryId: string): Promise<void> {
           temperature: 0.8,
           maxOutputTokens: 3500,
         }),
-      (v) => (v.reveal.includes(killerC.name.split(" ")[0]) ? null : `the reveal must name ${killerC.name}`),
+      (v) => {
+        if (!v.reveal.includes(killerC.name.split(" ")[0])) return `the reveal must name ${killerC.name}`;
+        // Shown on every outcome — must not address the reader's accusation.
+        const framing = accusationFraming(v.reveal);
+        if (framing) return framing;
+        // The reveal is the detective holding forth — allow each tic once.
+        return ticViolations(v.reveal, capsule, "voice");
+      },
     );
     if (warning) emit(mysteryId, "reveal", warning, "warn");
     g.prose!.revealNarrative = value.reveal;

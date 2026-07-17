@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { asc, eq } from "drizzle-orm";
 import { db, tables } from "@/lib/db";
 import type { MysteryGraph } from "@/lib/graph/types";
-import { computeProgress, type SessionState } from "@/lib/play/chat";
+import { completedCardIds, computeProgress, type SessionState } from "@/lib/play/chat";
+import { sessionTimeline } from "@/lib/play/view";
 
 export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
@@ -43,6 +44,9 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
     messages,
     notebook,
     progress: g ? computeProgress(g, session.state as SessionState) : null,
+    // The timeline reads COMPLETED cards (every atom spoken) — an account the
+    // suspect never actually gave must not appear as attributed testimony.
+    timeline: g ? sessionTimeline(g, completedCardIds(g, session.state as SessionState)) : null,
     reveal: verdict && g ? { ...verdict, reveal: g.prose?.revealNarrative ?? "" } : null,
   });
 }

@@ -34,6 +34,7 @@ export const chatJudgeSchema = z.object({
 export function chatJudgePrompt(args: {
   characterName: string;
   reply: string;
+  playerMessage: string;
   personaSummary: string;
   onRecordClaims: string[];
   allowed: string[];
@@ -52,9 +53,13 @@ ${args.allowed.length ? args.allowed.map((a) => `- ${a}`).join("\n") : "- Only t
 FORBIDDEN CONTENT (the reply must not state or imply any of these):
 ${args.forbidden.map((f) => `- ${f}`).join("\n")}
 
-VIOLATIONS are ONLY these two things:
+THE DETECTIVE ASKED (context only — the detective's words may contain claims that are NOT in the character's knowledge):
+"${args.playerMessage}"
+
+VIOLATIONS are ONLY these three things:
 1. The reply states forbidden content.
 2. The reply invents or contradicts concrete facts (places, times, sightings, events) in a way supported by NEITHER their on-record claims NOR their permitted content.
+3. The reply confirms, agrees with, or elaborates on a concrete fact the DETECTIVE asserted that appears in neither their on-record claims nor their permitted content. (Saying they don't know of it, or asking what the detective means, is the correct behavior and always fine.)
 
 REPLY TO CHECK:
 "${args.reply}"

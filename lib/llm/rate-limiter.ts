@@ -56,17 +56,7 @@ function refill(b: Bucket) {
   }
 }
 
-/** Can a request be admitted right now (or soon), without consuming anything? */
-export function availability(ref: ModelRef): "now" | "soon" | "exhausted" {
-  const b = bucketFor(ref);
-  refill(b);
-  if (b.exhaustedUntil && Date.now() < b.exhaustedUntil) return "exhausted";
-  if (b.dayCount >= b.rpd) return "exhausted";
-  if (Date.now() < b.cooldownUntil) return "soon";
-  return b.tokens >= 1 && b.waiters.length === 0 ? "now" : "soon";
-}
-
-/** Put a provider on cooldown after a 429/5xx so the chain skips it. */
+/** Put a provider on cooldown after a 429/5xx so callers back off briefly. */
 export function penalize(ref: ModelRef, ms = 30_000) {
   bucketFor(ref).cooldownUntil = Date.now() + ms;
 }
@@ -106,9 +96,15 @@ function drain(b: Bucket) {
  */
 export function acquire(ref: ModelRef, priority: Priority): Promise<void> {
   const b = bucketFor(ref);
+  const key = `${ref.provider}:${ref.model}`;
   refill(b);
-  if (b.dayCount >= b.rpd || (b.exhaustedUntil && Date.now() < b.exhaustedUntil)) {
-    return Promise.reject(new Error(`daily budget exhausted for ${ref.provider}:${ref.model}`));
+  if (b.exhaustedUntil && Date.now() < b.exhaustedUntil) {
+    const at = new Date(b.exhaustedUntil).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return Promise.reject(new Error(`provider daily quota exhausted for ${key} — retry after ${at}`));
+  }
+  if (b.dayCount >= b.rpd) {
+    const hoursLeft = Math.max(1, Math.ceil((b.dayStart + 86_400_000 - Date.now()) / 3_600_000));
+    return Promise.reject(new Error(`local daily budget (${b.rpd} requests) spent for ${key} — resets in ~${hoursLeft}h`));
   }
   if (b.tokens >= 1 && b.waiters.length === 0 && Date.now() >= b.cooldownUntil) {
     b.tokens -= 1;

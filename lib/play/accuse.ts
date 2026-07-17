@@ -6,6 +6,7 @@ import { db, tables } from "@/lib/db";
 import type { MysteryGraph } from "@/lib/graph/types";
 import { obtainableCards } from "@/lib/graph/graph";
 import { solve } from "@/lib/solve/solver";
+import { completedCardIds, type SessionState } from "@/lib/play/chat";
 
 export type AccusationVerdict = {
   outcome: "win" | "partial" | "loss";
@@ -37,8 +38,11 @@ export function gradeAccusation(args: {
   const reveal = g.prose?.revealNarrative ?? "";
 
   // Grade with the dossier (always in evidence) plus exactly the cards cited.
+  // Cited cards must be COMPLETED (every atom actually spoken in play) — a
+  // card the suspect only half-delivered isn't evidence the player holds.
+  const completed = new Set(completedCardIds(g, session.state as SessionState));
   const dossier = obtainableCards(g).filter((c) => c.holder.type === "dossier");
-  const cited = g.cards.filter((c) => args.selectedCardIds.includes(c.id));
+  const cited = g.cards.filter((c) => args.selectedCardIds.includes(c.id) && (completed.has(c.id) || c.holder.type === "dossier"));
   const result = solve(g, [...new Set([...dossier, ...cited])]);
   const killerVerdict = result.verdicts[killerId];
 
@@ -62,7 +66,7 @@ export function gradeAccusation(args: {
     outcome = "partial";
     headline = `The right name — but the case has holes.`;
     // Which conviction steps do the cited cards fail to cover?
-    const citedSet = new Set([...dossier.map((c) => c.id), ...args.selectedCardIds]);
+    const citedSet = new Set([...dossier.map((c) => c.id), ...cited.map((c) => c.id)]);
     missingStepTexts = g.solution.steps
       .filter((s) => ["means", "opportunity", "expose-lie"].includes(s.kind))
       .filter((s) => !s.requiredCardIds.every((id) => citedSet.has(id)))

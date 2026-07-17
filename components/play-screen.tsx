@@ -66,6 +66,9 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
       }
       await refetch();
     } catch (e) {
+      // The turn didn't happen server-side; put the question back so retrying
+      // is one click.
+      setInput(message);
       setSession((s) =>
         s
           ? {
@@ -224,10 +227,22 @@ export function PlayScreen({ mysteryId, sessionId, view }: { mysteryId: string; 
                   </p>
                 </div>
                 <div>
-                  <SectionLabel className="mb-1">The evening</SectionLabel>
-                  <ol className="space-y-1 text-sm text-muted-foreground">
-                    {view.slots.map((s) => (
-                      <li key={s.id}>{s.label}</li>
+                  <SectionLabel className="mb-1">The evening, as you reconstruct it</SectionLabel>
+                  <p className="mb-2 text-sm text-muted-foreground italic">
+                    Built from the examiner&apos;s anchors and what the suspects tell you. Accounts are testimony, not fact — and testimony can lie.
+                  </p>
+                  <ol className="space-y-1.5 text-sm">
+                    {(session?.timeline ?? []).map((s) => (
+                      <li key={s.id} className="flex gap-x-2">
+                        <span className="w-18 shrink-0 font-medium text-primary tabular-nums">{s.time}</span>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          {s.entries.map((e, i) => (
+                            <div key={i} className={e.kind === "anchor" ? "font-medium" : "text-muted-foreground"}>
+                              {e.text}
+                            </div>
+                          ))}
+                        </div>
+                      </li>
                     ))}
                   </ol>
                 </div>
